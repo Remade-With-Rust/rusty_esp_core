@@ -277,6 +277,9 @@ pub struct Nvs<F: Flash> {
     /// bytes down, its bitmap not) must not be written again; a page is
     /// checked before the first append since the partition was opened.
     blank_tail: u64,
+    /// Whether the partition has been looked over for a compaction that
+    /// lost its power, which the first write or removal does.
+    settled: bool,
 }
 
 impl<F: Flash> core::fmt::Debug for Nvs<F> {
@@ -310,6 +313,7 @@ impl<F: Flash> Nvs<F> {
             verified: [[0; 2]; VERIFIED_PAGES],
             compactions: 0,
             blank_tail: 0,
+            settled: false,
         };
         nvs.index_pages()?;
         Ok(nvs)
@@ -905,6 +909,75 @@ impl<F: Flash> Nvs<F> {
         Ok(target)
     }
 
+    /// Undo a compaction that lost its power between the first entry copied
+    /// and the old page's erase, before anything is written: the newest page
+    /// is then a copy of part of an older one, and holds a second version of
+    /// each value that no later write or removal would find. The older page
+    /// is whole until its erase, so the copy is what goes. A newest page
+    /// with anything of its own on it is left as it is.
+    fn settle(&mut self) -> Result<()> {
+        if self.settled {
+            return Ok(());
+        }
+        if self.ordered >= 2 {
+            let newest = self.order[self.ordered - 1];
+            let bitmap = self.bitmap(newest)?;
+            let undo = match Self::entry_state(&bitmap, 0) {
+                // nothing copied yet: only the reserve is to be given back
+                ENTRY_EMPTY => self.ordered as u32 == self.pages,
+                ENTRY_WRITTEN => {
+                    let mut copy = false;
+                    for i in 0..self.ordered - 1 {
+                        copy = copy || self.is_copy(newest, &bitmap, self.order[i])?;
+                    }
+                    copy
+                }
+                _ => false,
+            };
+            if undo {
+                self.flash.erase_page(newest * PAGE_SIZE)?;
+                self.blank_tail |= 1 << newest;
+                self.ns_cache = None;
+                self.verified = [[0; 2]; VERIFIED_PAGES];
+                self.index_pages()?;
+            }
+        }
+        self.settled = true;
+        Ok(())
+    }
+
+    /// True when the entries of `page` are the first live entries of `of`,
+    /// in order: what a compaction of `of` into `page` writes. An entry's
+    /// header carries its key, its size and its data's CRC, so headers that
+    /// are equal name equal values.
+    fn is_copy(&mut self, page: u32, bitmap: &[u8; 32], of: u32) -> Result<bool> {
+        let live = self.bitmap(of)?;
+        let (mut index, mut from) = (0, 0);
+        while index < ENTRIES_PER_PAGE && Self::entry_state(bitmap, index) == ENTRY_WRITTEN {
+            while from < ENTRIES_PER_PAGE && Self::entry_state(&live, from) != ENTRY_WRITTEN {
+                from += 1;
+            }
+            if from >= ENTRIES_PER_PAGE {
+                return Ok(false);
+            }
+            let e = self.entry(At { page, index })?;
+            if self
+                .entry(At {
+                    page: of,
+                    index: from,
+                })?
+                .0
+                != e.0
+            {
+                return Ok(false);
+            }
+            index += e.span();
+            from += e.span();
+        }
+        // an erased slot after the copies is a value that came later
+        Ok(index >= ENTRIES_PER_PAGE || Self::entry_state(bitmap, index) == ENTRY_EMPTY)
+    }
+
     /// Erase every value that is no longer live from the flash itself.
     ///
     /// NVS rewrites and removes by marking the old entry erased in its
@@ -919,6 +992,7 @@ impl<F: Flash> Nvs<F> {
     /// [`Self::compact`] guarantees for one page.
     pub fn scrub(&mut self) -> Result<u32> {
         let mut scrubbed = 0;
+        self.settle()?;
         // what a cut-off write left behind the last entry is stale too, and
         // must not be taken for entries when its page is compacted
         if let Some(active) = self.active_page()? {
@@ -960,6 +1034,7 @@ impl<F: Flash> Nvs<F> {
             };
             if let Err(e) = self.compact(page, state, max_seq) {
                 self.blank_tail = 0;
+                self.settled = false;
                 return Err(e);
             }
             scrubbed += 1;
@@ -1058,6 +1133,7 @@ impl<F: Flash> Nvs<F> {
         let Some(ns) = self.namespace_index(ns.as_bytes())? else {
             return Ok(false);
         };
+        self.settle()?;
         self.remove_in(ns, key.as_bytes())
     }
 
@@ -1102,11 +1178,13 @@ impl<F: Flash> Nvs<F> {
         if done.is_err() {
             // whatever the failure left is looked for before the next append
             self.blank_tail = 0;
+            self.settled = false;
         }
         done
     }
 
     fn put_blob_in(&mut self, ns: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
+        self.settle()?;
         let ns = self.namespace_index_or_create(ns)?;
         // the value there now decides the new version's chunk numbers
         let old = self.only_value(ns, key)?;
@@ -2001,6 +2079,102 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// The power lost anywhere in a write that compacts, or in a scrub: every
+    /// value reads, and the partition keeps taking writes and removals for
+    /// good.
+    #[test]
+    fn a_compaction_cut_short_loses_nothing_and_blocks_nothing() {
+        // the last number of rewrites before one compacts
+        let page_of = |image: &[u8]| {
+            let nvs = Nvs::open(RamFlash::from_image(image)).unwrap();
+            nvs.order[0]
+        };
+        let rounds = (0..60).find(|&n| page_of(&used(3, n + 1)) != 0).unwrap();
+        let after = |cut: usize, left: &[u8], what: &str| {
+            let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+            assert_eq!(
+                get(&mut nvs, "janus", "cold").unwrap(),
+                [0xC0; 200],
+                "{what} {cut}"
+            );
+            for v in 0..40u8 {
+                nvs.put_blob("janus", "cold", &[v; 200])
+                    .unwrap_or_else(|e| panic!("{what} {cut}, write {v}: {e:?}"));
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [v; 200],
+                    "{what} {cut}"
+                );
+            }
+            assert!(get(&mut nvs, "janus", "hot").is_some(), "{what} {cut}");
+            for key in ["hot", "cold"] {
+                assert!(nvs.remove("janus", key).unwrap());
+                assert_eq!(
+                    get(&mut nvs, "janus", key),
+                    None,
+                    "{what} {cut}: {key} came back"
+                );
+            }
+        };
+        let mut first = 0;
+        at_every_cut(
+            &used(3, rounds),
+            |nvs| nvs.put_blob("janus", "hot", &[0xEE; 322]),
+            |cut, left| {
+                first = page_of(left);
+                after(cut, left, "write, cut");
+            },
+        );
+        assert_ne!(first, 0, "no compaction in it");
+        for pages in [3, 6] {
+            at_every_cut(
+                &used(pages, 13),
+                |nvs| nvs.scrub().map(|_| ()),
+                |cut, left| after(cut, left, "scrub, cut"),
+            );
+        }
+    }
+
+    /// Values a firmware without that look wrote behind such a copy stay:
+    /// the page then has something of its own, erased or live.
+    #[test]
+    fn a_copy_with_later_values_behind_it_is_left_alone() {
+        let mut seen = 0;
+        at_every_cut(
+            &used(3, 13),
+            |nvs| nvs.scrub().map(|_| ()),
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                if nvs.ordered < 2 || nvs.order[1] == 0 {
+                    return;
+                }
+                nvs.settled = true;
+                let late = nvs
+                    .put_blob("janus", "late", &[1; 40])
+                    .and_then(|()| nvs.put_blob("janus", "late", &[2; 40]))
+                    .and_then(|()| nvs.get("janus", "late", &mut [0; 40]));
+                // cut within a value's copy, that page was lost before this
+                if late != Ok(Some(40)) {
+                    return;
+                }
+                let mut nvs = Nvs::open(nvs.into_flash()).unwrap();
+                seen += 1;
+                nvs.put_blob("janus", "more", &[3; 40]).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "late").unwrap(),
+                    [2; 40],
+                    "cut {cut}"
+                );
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [0xC0; 200],
+                    "cut {cut}"
+                );
+            },
+        );
+        assert!(seen > 3, "{seen} copies");
     }
 
     #[test]
