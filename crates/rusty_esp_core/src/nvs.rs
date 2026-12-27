@@ -779,9 +779,9 @@ impl<F: Flash> Nvs<F> {
             // two bits a slot, from `start` to `end` within their word
             let slots = (!0u32 >> (32 - 2 * (end - start))) << (2 * (start % 16));
             let at = page * PAGE_SIZE + BITMAP_OFFSET + start / 16 * 4;
-            let mut w = [0u8; 4];
-            self.flash.read(at, &mut w)?;
-            let word = u32::from_le_bytes(w) & (!slots | (u32::from(state) * 0x5555_5555));
+            // a `1` leaves its bit as it is, so the other slots of the word
+            // need not be read first
+            let word = !slots | (u32::from(state) * 0x5555_5555);
             self.flash.write(at, &word.to_le_bytes())?;
             end = start;
         }
