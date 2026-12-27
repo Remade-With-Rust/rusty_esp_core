@@ -170,8 +170,10 @@ pub trait Flash {
     }
 }
 
-/// One 32-byte entry.
+/// One 32-byte entry, on a word boundary: a flash driver reads straight into
+/// it, and the CRC takes it a word at a time.
 #[derive(Clone, Copy)]
+#[repr(align(4))]
 struct Entry([u8; 32]);
 
 impl Entry {
@@ -201,18 +203,17 @@ impl Entry {
     fn u32_at(&self, at: usize) -> u32 {
         u32::from_le_bytes([self.0[at], self.0[at + 1], self.0[at + 2], self.0[at + 3]])
     }
-    /// The header CRC covers bytes 0..4 and 8..32.
+    /// The header CRC: over bytes 0..4 and 8..32.
+    fn crc(&self) -> u32 {
+        let head = crc32_update(!0xFFFF_FFFFu32, &self.0[..4]);
+        !crc32_update(head, &self.0[8..])
+    }
     fn crc_ok(&self) -> bool {
-        let mut covered = [0u8; 28];
-        covered[..4].copy_from_slice(&self.0[..4]);
-        covered[4..].copy_from_slice(&self.0[8..]);
-        crc32(&covered) == self.u32_at(4)
+        self.crc() == self.u32_at(4)
     }
     fn seal(&mut self) {
-        let mut covered = [0u8; 28];
-        covered[..4].copy_from_slice(&self.0[..4]);
-        covered[4..].copy_from_slice(&self.0[8..]);
-        self.0[4..8].copy_from_slice(&crc32(&covered).to_le_bytes());
+        let crc = self.crc();
+        self.0[4..8].copy_from_slice(&crc.to_le_bytes());
     }
     fn new(ns: u8, ty: u8, span: u8, chunk: u8, key: &[u8]) -> Self {
         let mut e = [0xFFu8; 32];
@@ -457,12 +458,12 @@ impl<F: Flash> Nvs<F> {
     }
 
     fn entry(&mut self, at: At) -> Result<Entry> {
-        let mut e = [0u8; 32];
+        let mut e = Entry([0u8; 32]);
         self.flash.read(
             at.page * PAGE_SIZE + ENTRIES_OFFSET + at.index * ENTRY_SIZE,
-            &mut e,
+            &mut e.0,
         )?;
-        Ok(Entry(e))
+        Ok(e)
     }
 
     /// Visit every written entry header, oldest page first, in order;
