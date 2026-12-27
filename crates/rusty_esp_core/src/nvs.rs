@@ -377,6 +377,44 @@ impl<F: Flash> Nvs<F> {
         (bitmap[bit / 8] >> (bit & 7)) & 0b11
     }
 
+    /// The first slot at or after `from` in `state`, `ENTRIES_PER_PAGE`
+    /// when there is none: sixteen slots to a word of the bitmap.
+    fn next_in(bitmap: &[u8; 32], from: u32, state: u8) -> u32 {
+        Self::next_slot(bitmap, from, |word| slots_in(word, state))
+    }
+
+    /// The first slot at or after `from` that `slots` picks out of its word
+    /// of the bitmap (the low bit of each slot, as [`slots_in`] answers).
+    fn next_slot(bitmap: &[u8; 32], from: u32, slots: impl Fn(u32) -> u32) -> u32 {
+        let mut mask = !0u32 << ((from % 16) * 2);
+        for (i, w) in bitmap
+            .chunks_exact(4)
+            .enumerate()
+            .skip((from / 16) as usize)
+        {
+            let hit = slots(u32::from_le_bytes([w[0], w[1], w[2], w[3]])) & mask;
+            if hit != 0 {
+                return (i as u32 * 16 + hit.trailing_zeros() / 2).min(ENTRIES_PER_PAGE);
+            }
+            mask = !0;
+        }
+        ENTRIES_PER_PAGE
+    }
+
+    /// The slot after the last one that is not empty, 0 when all are.
+    fn marked_end(bitmap: &[u8; 32]) -> u32 {
+        for (i, w) in bitmap.chunks_exact(4).enumerate().rev() {
+            let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            let hit = !slots_in(word, ENTRY_EMPTY) & 0x5555_5555;
+            // the two slots the last word has over are not entries
+            let hit = if i == 7 { hit & 0x0FFF_FFFF } else { hit };
+            if hit != 0 {
+                return i as u32 * 16 + (31 - hit.leading_zeros()) / 2 + 1;
+            }
+        }
+        0
+    }
+
     fn entry(&mut self, at: At) -> Result<Entry> {
         let mut e = [0u8; 32];
         self.flash.read(
@@ -745,16 +783,11 @@ impl<F: Flash> Nvs<F> {
     /// when it loads a page; writing into them would `AND` two values.
     fn next_free(&mut self, page: u32) -> Result<u32> {
         let bitmap = self.bitmap(page)?;
-        let free = (0..ENTRIES_PER_PAGE)
-            .find(|&i| Self::entry_state(&bitmap, i) == ENTRY_EMPTY)
-            .unwrap_or(ENTRIES_PER_PAGE);
+        let free = Self::next_in(&bitmap, 0, ENTRY_EMPTY);
         if self.blank_tail & (1 << page) != 0 {
             return Ok(free);
         }
-        let mut end = (free..ENTRIES_PER_PAGE)
-            .rev()
-            .find(|&i| Self::entry_state(&bitmap, i) != ENTRY_EMPTY)
-            .map_or(free, |i| i + 1);
+        let mut end = Self::marked_end(&bitmap).max(free);
         let mut run = Run([0; 8 * ENTRY_SIZE as usize]);
         for first in (free..ENTRIES_PER_PAGE).step_by(8) {
             let slots = (ENTRIES_PER_PAGE - first).min(8);
@@ -1287,6 +1320,13 @@ impl<F: Flash> Nvs<F> {
             }
         }
     }
+}
+
+/// Of sixteen slots' states, two bits each, the low bit of each slot that is
+/// in `state`.
+fn slots_in(word: u32, state: u8) -> u32 {
+    let differ = word ^ (u32::from(state) * 0x5555_5555);
+    !(differ | (differ >> 1)) & 0x5555_5555
 }
 
 /// A set of chunk numbers.
@@ -2175,6 +2215,47 @@ mod tests {
             },
         );
         assert!(seen > 3, "{seen} copies");
+    }
+
+    /// The word-wise bitmap walks are the slot-by-slot ones, over random
+    /// bitmaps, runs of one state and every starting slot.
+    #[test]
+    fn the_bitmap_words_answer_as_the_slots_do() {
+        let mut x = 0x2545_F491u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for round in 0..400u32 {
+            let mut bitmap = [0u8; 32];
+            for b in &mut bitmap {
+                *b = match round % 5 {
+                    0 => next() as u8,
+                    1 => (next() | next() | next()) as u8,
+                    2 => [0xFF, 0xAA, 0x00][(next() % 3) as usize],
+                    3 => 0xFF,
+                    _ => 0x00,
+                };
+            }
+            let marked = (0..ENTRIES_PER_PAGE)
+                .rev()
+                .find(|&i| Nvs::<RamFlash>::entry_state(&bitmap, i) != ENTRY_EMPTY);
+            assert_eq!(
+                Nvs::<RamFlash>::marked_end(&bitmap),
+                marked.map_or(0, |i| i + 1)
+            );
+            for state in [ENTRY_EMPTY, ENTRY_WRITTEN, ENTRY_ERASED] {
+                let is = |i: &u32| Nvs::<RamFlash>::entry_state(&bitmap, *i) == state;
+                for from in 0..=ENTRIES_PER_PAGE + 40 {
+                    let want = (from..ENTRIES_PER_PAGE)
+                        .find(is)
+                        .unwrap_or(ENTRIES_PER_PAGE);
+                    assert_eq!(Nvs::<RamFlash>::next_in(&bitmap, from, state), want);
+                }
+            }
+        }
     }
 
     #[test]
