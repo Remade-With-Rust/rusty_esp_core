@@ -128,7 +128,30 @@ impl Capability {
     /// Parse a wire tag.
     #[must_use]
     pub fn parse(tag: &str) -> Option<Capability> {
-        Capability::ALL.iter().copied().find(|c| c.tag() == tag)
+        const KEYS: [u16; Capability::ALL.len()] = {
+            let mut keys = [0; Capability::ALL.len()];
+            let mut i = 0;
+            while i < keys.len() {
+                keys[i] = tag_key(Capability::ALL[i].tag());
+                i += 1;
+            }
+            keys
+        };
+        let key = tag_key(tag);
+        KEYS.iter()
+            .zip(Capability::ALL)
+            .find(|&(&k, c)| k == key && c.tag() == tag)
+            .map(|(_, c)| *c)
+    }
+}
+
+/// A tag's length and last byte: almost every other tag differs in it, so a
+/// tag is looked for by its key and compared once, not two dozen times.
+const fn tag_key(tag: &str) -> u16 {
+    let tag = tag.as_bytes();
+    match tag.last() {
+        Some(&last) => (tag.len() as u8 as u16) << 8 | last as u16,
+        None => 0,
     }
 }
 
@@ -701,6 +724,30 @@ mod tests {
         assert_eq!(Capability::parse("nope"), None);
         for s in [Status::Available, Status::Preview, Status::Planned] {
             assert_eq!(Status::parse(s.tag()), Some(s));
+        }
+    }
+
+    /// The search by key answers as the plain search does: for every tag,
+    /// every one-byte change to one, every cut, and lengths that wrap.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn a_tag_is_found_as_the_plain_search_finds_it() {
+        let plain = |tag: &str| Capability::ALL.iter().copied().find(|c| c.tag() == tag);
+        assert_eq!(Capability::parse(""), None);
+        for c in Capability::ALL {
+            let tag = c.tag();
+            for i in 0..tag.len() {
+                assert_eq!(Capability::parse(&tag[..i]), plain(&tag[..i]));
+                for b in 0..128u8 {
+                    let mut t = tag.as_bytes().to_vec();
+                    t[i] = b;
+                    let t = alloc::string::String::from_utf8(t).unwrap();
+                    assert_eq!(Capability::parse(&t), plain(&t), "{t:?}");
+                }
+            }
+            let mut long = alloc::string::String::from("x").repeat(256);
+            long.push_str(tag);
+            assert_eq!(Capability::parse(&long), None);
         }
     }
 
