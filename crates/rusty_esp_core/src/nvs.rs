@@ -972,9 +972,12 @@ impl<F: Flash> Nvs<F> {
     }
 
     /// Mark the entries of the value at `at` erased: its header and, for a
-    /// string or a chunk, the data entries its span covers.
+    /// string or a chunk, the data entries its span covers. The header goes
+    /// last: a data entry left marked with its header gone would be read as
+    /// a header itself, and the page as corrupt from there on.
     fn erase_span(&mut self, at: At, e: &Entry) -> Result<()> {
-        for i in 0..e.span() {
+        let span = e.span().min(ENTRIES_PER_PAGE - at.index);
+        for i in (0..span).rev() {
             self.mark(at.page, at.index + i, ENTRY_ERASED)?;
         }
         Ok(())
@@ -1853,6 +1856,42 @@ mod tests {
         let mut nvs = Nvs::open(flash).unwrap();
         nvs.put_blob("janus", "a", &[0xFF; 300]).unwrap();
         assert_eq!(get(&mut nvs, "janus", "a").unwrap(), [0xFF; 300]);
+    }
+
+    /// Removing or replacing a value never leaves a page unreadable, wherever
+    /// the power goes: blobs, and strings as the provisioning tools write
+    /// them.
+    #[test]
+    fn an_erase_cut_short_leaves_every_other_value_readable() {
+        at_every_cut(
+            &used(3, 3),
+            |nvs| nvs.remove("janus", "cold").map(|_| ()),
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "hot").unwrap(),
+                    [2; 322],
+                    "cut {cut}"
+                );
+            },
+        );
+        at_every_cut(
+            SETTINGS,
+            |nvs| nvs.put_blob("janus", "wifi.psk", b"sealed where it lay"),
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "maker").unwrap(),
+                    b"did:mata:test",
+                    "cut {cut}"
+                );
+                let psk = get(&mut nvs, "janus", "wifi.psk").unwrap();
+                assert!(
+                    psk == b"census-pass" || psk == b"sealed where it lay",
+                    "cut {cut}"
+                );
+            },
+        );
     }
 
     #[test]
