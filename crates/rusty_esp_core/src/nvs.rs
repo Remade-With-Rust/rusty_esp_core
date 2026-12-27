@@ -261,6 +261,11 @@ pub struct Nvs<F: Flash> {
     /// Data pages in sequence order (oldest first), then their count.
     order: [u32; MAX_PAGES],
     ordered: usize,
+    /// The data pages that are active and those that are full, one bit
+    /// each, as their headers said when they were indexed: at open and
+    /// after every write to one.
+    active: u64,
+    full: u64,
     /// The last namespace resolved: its name, the name's length, its index.
     /// What a scan would answer while the partition is unchanged; every
     /// method that writes clears it (W2 of the optimization campaign).
@@ -309,6 +314,8 @@ impl<F: Flash> Nvs<F> {
             pages,
             order: [0; MAX_PAGES],
             ordered: 0,
+            active: 0,
+            full: 0,
             ns_cache: None,
             verified: [[0; 2]; VERIFIED_PAGES],
             compactions: 0,
@@ -347,9 +354,15 @@ impl<F: Flash> Nvs<F> {
     fn index_pages(&mut self) -> Result<()> {
         let mut seqs = [0u32; MAX_PAGES];
         let mut n = 0usize;
+        let (mut active, mut full) = (0u64, 0u64);
         for page in 0..self.pages {
             let h = self.header(page)?;
             if h.state == STATE_ACTIVE || h.state == STATE_FULL {
+                *if h.state == STATE_ACTIVE {
+                    &mut active
+                } else {
+                    &mut full
+                } |= 1 << page;
                 // insertion sort: MAX_PAGES is small and this runs once
                 let mut i = n;
                 while i > 0 && seqs[i - 1] > h.seq {
@@ -363,6 +376,8 @@ impl<F: Flash> Nvs<F> {
             }
         }
         self.ordered = n;
+        self.active = active;
+        self.full = full;
         Ok(())
     }
 
@@ -820,15 +835,10 @@ impl<F: Flash> Nvs<F> {
         Ok(end)
     }
 
-    /// The active page, if there is one.
-    fn active_page(&mut self) -> Result<Option<u32>> {
-        for i in 0..self.ordered {
-            let page = self.order[i];
-            if self.header(page)?.state == STATE_ACTIVE {
-                return Ok(Some(page));
-            }
-        }
-        Ok(None)
+    /// The active page, if there is one: the oldest, were there several.
+    fn active_page(&self) -> Option<u32> {
+        let data = &self.order[..self.ordered];
+        data.iter().copied().find(|&p| self.active & (1 << p) != 0)
     }
 
     /// Bring a free page into use as the active one: erase it if it is not
@@ -1037,7 +1047,7 @@ impl<F: Flash> Nvs<F> {
         self.settle()?;
         // what a cut-off write left behind the last entry is stale too, and
         // must not be taken for entries when its page is compacted
-        if let Some(active) = self.active_page()? {
+        if let Some(active) = self.active_page() {
             self.next_free(active)?;
         }
         loop {
@@ -1058,7 +1068,7 @@ impl<F: Flash> Nvs<F> {
             }
             // one active page at a time: the current one becomes full, so it
             // can be a victim and the compacted page is the only active one
-            if let Some(active) = self.active_page()? {
+            if let Some(active) = self.active_page() {
                 self.mark_full(active)?;
             }
             let mut target = None;
@@ -1094,7 +1104,7 @@ impl<F: Flash> Nvs<F> {
     /// compacted one with entries already on it; one that is still short is
     /// marked full and the next taken, once.
     fn page_with_room(&mut self, entries: u32) -> Result<(u32, u32)> {
-        if let Some(page) = self.active_page()? {
+        if let Some(page) = self.active_page() {
             let free = self.next_free(page)?;
             if ENTRIES_PER_PAGE - free >= entries {
                 return Ok((page, free));
