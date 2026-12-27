@@ -189,10 +189,16 @@ impl Entry {
     fn chunk(&self) -> u8 {
         self.0[3]
     }
+    #[cfg(test)]
     fn key(&self) -> &[u8] {
         let field = &self.0[8..24];
         let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
         &field[..end]
+    }
+    /// `self.key() == key`, for a key without a NUL in it (none may have
+    /// one): `key`'s bytes, then the field's end or a NUL.
+    fn is_key(&self, key: &[u8]) -> bool {
+        self.0[8..24].starts_with(key) && (key.len() == 16 || self.0[8 + key.len()] == 0)
     }
     fn data(&self) -> &[u8] {
         &self.0[24..32]
@@ -535,7 +541,7 @@ impl<F: Flash> Nvs<F> {
     fn namespace_index_scan(&mut self, name: &[u8]) -> Result<Option<u8>> {
         let mut found = None;
         self.scan(|_, e| {
-            if e.ns() == 0 && e.ty() == TYPE_U8 && e.key() == name {
+            if e.ns() == 0 && e.ty() == TYPE_U8 && e.is_key(name) {
                 found = Some(e.data()[0]);
                 true
             } else {
@@ -565,7 +571,7 @@ impl<F: Flash> Nvs<F> {
     fn find_chunk(&mut self, ns: u8, key: &[u8], chunk: u8) -> Result<Option<(At, Entry)>> {
         let mut found = None;
         self.scan(|at, e| {
-            if e.ns() == ns && e.ty() == TYPE_BLOB_DATA && e.chunk() == chunk && e.key() == key {
+            if e.ns() == ns && e.ty() == TYPE_BLOB_DATA && e.chunk() == chunk && e.is_key(key) {
                 found = Some((at, *e));
                 true
             } else {
@@ -707,7 +713,7 @@ impl<F: Flash> Nvs<F> {
     ) -> Result<Option<(At, Entry)>> {
         let mut found = None;
         self.scan(|at, e| {
-            if e.ns() != ns || e.key() != key {
+            if e.ns() != ns || !e.is_key(key) {
                 return false;
             }
             if e.ty() != TYPE_BLOB_DATA {
@@ -730,7 +736,7 @@ impl<F: Flash> Nvs<F> {
     fn find_not_chunk(&mut self, ns: u8, key: &[u8]) -> Result<Option<(At, Entry)>> {
         let mut found = None;
         self.scan(|at, e| {
-            if e.ns() == ns && e.ty() != TYPE_BLOB_DATA && e.key() == key {
+            if e.ns() == ns && e.ty() != TYPE_BLOB_DATA && e.is_key(key) {
                 found = Some((at, *e));
                 true
             } else {
@@ -750,7 +756,7 @@ impl<F: Flash> Nvs<F> {
         let mut twice = false;
         let mut seen = ChunkSet::default();
         self.scan(|at, e| {
-            if e.ns() == ns && e.key() == key {
+            if e.ns() == ns && e.is_key(key) {
                 if e.ty() == TYPE_BLOB_DATA {
                     twice |= !seen.insert(e.chunk());
                 } else if value.is_none() {
@@ -770,7 +776,7 @@ impl<F: Flash> Nvs<F> {
             let mut index = false;
             let mut kept = ChunkSet::default();
             self.scan(|at, e| {
-                if e.ns() != ns || e.key() != key {
+                if e.ns() != ns || !e.is_key(key) {
                     return false;
                 }
                 let keep = if e.ty() == TYPE_BLOB_DATA {
@@ -2360,6 +2366,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The key test against the key read out, over short, full and damaged
+    /// fields (bytes after the NUL are not the key's).
+    #[test]
+    fn a_key_matches_as_its_field_reads() {
+        let keys: [&[u8]; 8] = [
+            b"a",
+            b"ab",
+            b"abc",
+            b"b",
+            b"wifi.psk",
+            b"wifi.psk2",
+            b"abcdefghijklmno",
+            b"abcdefghijklmnop",
+        ];
+        for stored in keys {
+            for junk in [0u8, b'x'] {
+                let mut e = Entry::new(1, TYPE_U8, 1, CHUNK_ANY, stored);
+                if stored.len() < 15 {
+                    e.0[8 + stored.len() + 1..24].fill(junk);
+                }
+                for key in keys {
+                    assert_eq!(e.is_key(key), e.key() == key, "{stored:?} {key:?}");
+                }
+            }
+        }
+        let empty = Entry::new(1, TYPE_U8, 1, CHUNK_ANY, b"");
+        assert!(!empty.is_key(b"a"));
     }
 
     #[test]
