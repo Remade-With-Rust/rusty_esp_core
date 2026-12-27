@@ -36,11 +36,11 @@
 //! setup sessions filled the bench XIAO's 3-page identity partition (E3's
 //! C16, run 3: the adoption's record refused by the store).
 //!
-//! Replacing a value marks the old entries erased and then writes the new
-//! ones. A power loss between the two loses the key; ESP-IDF orders it the
-//! other way round at the cost of a duplicate its loader must resolve. For
-//! a key written once this window never opens, and this module says so
-//! rather than carrying the resolver.
+//! Replacing a value writes the new version whole, under other chunk
+//! numbers, and then marks the old one erased, as ESP-IDF does. A power
+//! loss in between leaves both: a reader gets the old one, and the next
+//! write or removal of that key erases whatever its value is not made of
+//! before it does anything else.
 //!
 //! The flash behind it is the [`Flash`] trait: reads and writes of
 //! four-byte-aligned words at partition-relative offsets, and page erase —
@@ -620,10 +620,11 @@ impl<F: Flash> Nvs<F> {
         }
     }
 
-    /// `find`, skipping `BLOB_DATA` chunks (they carry the key too).
-    /// [`Nvs::find_not_chunk`], noting the first header of each chunk number
-    /// of `key` it passes (up to [`NOTED`] numbers; the first occurrence
-    /// only, so a noted chunk is the one `find_chunk` would find).
+    /// The entry that names the value under `key` in `ns` (its `BLOB_DATA`
+    /// chunks carry the key too, and are not it), noting the first header
+    /// of each chunk number of `key` it passes (up to [`NOTED`] numbers; the
+    /// first occurrence only, so a noted chunk is the one `find_chunk` would
+    /// find).
     fn find_not_chunk_noting(
         &mut self,
         ns: u8,
@@ -663,6 +664,56 @@ impl<F: Flash> Nvs<F> {
             }
         })?;
         Ok(found)
+    }
+
+    /// The value under `key` in `ns`, the one a reader gets, after erasing
+    /// whatever else is there under that key: the chunks of a write that
+    /// lost its power before its index was down, or the whole new version
+    /// of one that lost it before the old version was erased. Left alone,
+    /// either answers for the next version written under its chunk numbers.
+    fn only_value(&mut self, ns: u8, key: &[u8]) -> Result<Option<(At, Entry)>> {
+        let mut value: Option<(At, Entry)> = None;
+        let mut twice = false;
+        let mut seen = ChunkSet::default();
+        self.scan(|at, e| {
+            if e.ns() == ns && e.key() == key {
+                if e.ty() == TYPE_BLOB_DATA {
+                    twice |= !seen.insert(e.chunk());
+                } else if value.is_none() {
+                    value = Some((at, *e));
+                } else {
+                    twice = true;
+                }
+            }
+            false
+        })?;
+        let own = ChunkSet::of(value.as_ref().map(|(_, e)| e));
+        if !twice && seen.within(&own) {
+            return Ok(value);
+        }
+        loop {
+            let mut stray = None;
+            let mut index = false;
+            let mut kept = ChunkSet::default();
+            self.scan(|at, e| {
+                if e.ns() != ns || e.key() != key {
+                    return false;
+                }
+                let keep = if e.ty() == TYPE_BLOB_DATA {
+                    own.contains(e.chunk()) && kept.insert(e.chunk())
+                } else {
+                    !core::mem::replace(&mut index, true)
+                };
+                if !keep {
+                    stray = Some((at, *e));
+                }
+                !keep
+            })?;
+            let Some((at, e)) = stray else {
+                return Ok(value);
+            };
+            self.erase_span(at, &e)?;
+        }
     }
 
     // ---- writing ---------------------------------------------------------
@@ -1011,7 +1062,7 @@ impl<F: Flash> Nvs<F> {
     }
 
     fn remove_in(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
-        let Some((at, e)) = self.find_not_chunk(ns, key)? else {
+        let Some((at, e)) = self.only_value(ns, key)? else {
             return Ok(false);
         };
         if e.ty() == TYPE_BLOB_IDX {
@@ -1058,7 +1109,7 @@ impl<F: Flash> Nvs<F> {
     fn put_blob_in(&mut self, ns: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
         let ns = self.namespace_index_or_create(ns)?;
         // the value there now decides the new version's chunk numbers
-        let old = self.find_not_chunk(ns, key)?;
+        let old = self.only_value(ns, key)?;
         let start = match old {
             Some((_, e)) if e.ty() == TYPE_BLOB_IDX => e.0[29] ^ 0x80,
             _ => 0,
@@ -1157,6 +1208,35 @@ impl<F: Flash> Nvs<F> {
                 return Ok(());
             }
         }
+    }
+}
+
+/// A set of chunk numbers.
+#[derive(Default)]
+struct ChunkSet([u32; 8]);
+
+impl ChunkSet {
+    /// The numbers the value `e` is made of: none unless it is a blob's index.
+    fn of(e: Option<&Entry>) -> Self {
+        let mut set = ChunkSet::default();
+        if let Some(e) = e.filter(|e| e.ty() == TYPE_BLOB_IDX) {
+            for c in 0..e.0[28] {
+                set.insert(e.0[29].wrapping_add(c));
+            }
+        }
+        set
+    }
+    fn contains(&self, n: u8) -> bool {
+        self.0[usize::from(n / 32)] & (1 << (n % 32)) != 0
+    }
+    /// Add `n`; false when it was there already.
+    fn insert(&mut self, n: u8) -> bool {
+        let new = !self.contains(n);
+        self.0[usize::from(n / 32)] |= 1 << (n % 32);
+        new
+    }
+    fn within(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| a & !b == 0)
     }
 }
 
@@ -1890,6 +1970,35 @@ mod tests {
                     psk == b"census-pass" || psk == b"sealed where it lay",
                     "cut {cut}"
                 );
+            },
+        );
+    }
+
+    /// What a cut-off write left under a key does not answer for the next
+    /// one, and does not come back when the key is removed.
+    #[test]
+    fn a_rewrite_after_a_power_loss_is_the_value() {
+        at_every_cut(
+            &used(3, 3),
+            |nvs| nvs.put_blob("janus", "cold", &[0xAA; 200]),
+            |cut, left| {
+                for removed in [false, true] {
+                    let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                    let now = get(&mut nvs, "janus", "cold").unwrap();
+                    assert!(now == [0xC0; 200] || now == [0xAA; 200], "cut {cut}");
+                    if removed {
+                        assert!(nvs.remove("janus", "cold").unwrap());
+                        assert_eq!(get(&mut nvs, "janus", "cold"), None, "cut {cut}");
+                    }
+                    for v in [1u8, 2, 3] {
+                        nvs.put_blob("janus", "cold", &[v; 200]).unwrap();
+                        assert_eq!(
+                            get(&mut nvs, "janus", "cold").unwrap(),
+                            [v; 200],
+                            "cut {cut}"
+                        );
+                    }
+                }
             },
         );
     }
