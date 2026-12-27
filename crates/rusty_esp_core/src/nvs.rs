@@ -269,12 +269,14 @@ pub struct Nvs<F: Flash> {
     /// The highest sequence number among them, once there is one.
     max_seq: Option<u32>,
     /// The last namespace resolved: its name, the name's length, its index.
-    /// What a scan would answer while the partition is unchanged; every
-    /// method that writes clears it (W2 of the optimization campaign).
+    /// Good for as long as the partition is open: a namespace is never
+    /// removed or renumbered, and a compaction copies its entry as it is
+    /// (W2 of the optimization campaign).
     ns_cache: Option<([u8; 16], u8, u8)>,
-    /// Entry headers whose CRC has been checked since the last write, one
-    /// bit each, for the first [`VERIFIED_PAGES`] pages (W17); cleared by
-    /// every method that writes.
+    /// Entry headers whose CRC has been checked, one bit each, for the
+    /// first [`VERIFIED_PAGES`] pages (W17). Entries are only ever written
+    /// into empty slots, so nothing short of the page's erase changes a
+    /// header that has been checked, and that clears its page.
     verified: [[u64; 2]; VERIFIED_PAGES],
     /// Compactions so far: an [`At`] taken before one may name a page that
     /// has been erased since.
@@ -385,6 +387,13 @@ impl<F: Flash> Nvs<F> {
         Ok(())
     }
 
+    /// `page` was erased: its headers are to be checked again.
+    fn forget(&mut self, page: u32) {
+        if let Some(headers) = self.verified.get_mut(page as usize) {
+            *headers = [0; 2];
+        }
+    }
+
     fn bitmap(&mut self, page: u32) -> Result<[u8; 32]> {
         let mut b = [0u8; 32];
         self.flash.read(page * PAGE_SIZE + BITMAP_OFFSET, &mut b)?;
@@ -469,9 +478,9 @@ impl<F: Flash> Nvs<F> {
                     ENTRY_WRITTEN => {
                         let at = At { page, index };
                         let e = self.entry(at)?;
-                        // a header checked since the last write is not
-                        // checked again (W17); the flash cannot have
-                        // changed under it
+                        // a header that has been checked is not checked
+                        // again (W17): the flash cannot have changed under
+                        // it since
                         let (p, w, bit) =
                             (page as usize, (index / 64) as usize, 1u64 << (index % 64));
                         let known = p < VERIFIED_PAGES && self.verified[p][w] & bit != 0;
@@ -991,8 +1000,7 @@ impl<F: Flash> Nvs<F> {
         self.flash.erase_page(victim * PAGE_SIZE)?;
         self.blank_tail |= 1 << victim;
         self.compactions = self.compactions.wrapping_add(1);
-        self.ns_cache = None;
-        self.verified = [[0; 2]; VERIFIED_PAGES];
+        self.forget(victim);
         self.unindex(victim);
         Ok(target)
     }
@@ -1025,8 +1033,7 @@ impl<F: Flash> Nvs<F> {
             if undo {
                 self.flash.erase_page(newest * PAGE_SIZE)?;
                 self.blank_tail |= 1 << newest;
-                self.ns_cache = None;
-                self.verified = [[0; 2]; VERIFIED_PAGES];
+                self.forget(newest);
                 self.index_pages()?;
             }
         }
@@ -1206,8 +1213,6 @@ impl<F: Flash> Nvs<F> {
     /// Remove `key` from `ns`, whatever its type; `Ok(false)` when it was
     /// not there.
     pub fn remove(&mut self, ns: &str, key: &str) -> Result<bool> {
-        self.ns_cache = None;
-        self.verified = [[0; 2]; VERIFIED_PAGES];
         check_namespace(ns)?;
         check_key(key)?;
         let Some(ns) = self.namespace_index(ns.as_bytes())? else {
@@ -1247,8 +1252,6 @@ impl<F: Flash> Nvs<F> {
     /// `InvalidFormat` for an empty value, a value of more than 127 chunks,
     /// or a name outside the rules.
     pub fn put_blob(&mut self, ns: &str, key: &str, value: &[u8]) -> Result<()> {
-        self.ns_cache = None;
-        self.verified = [[0; 2]; VERIFIED_PAGES];
         check_namespace(ns)?;
         check_key(key)?;
         if value.is_empty() || value.len() > 0xFFFF * 64 {
