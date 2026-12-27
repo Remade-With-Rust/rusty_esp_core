@@ -581,6 +581,21 @@ impl<F: Flash> Nvs<F> {
         Ok(found)
     }
 
+    /// [`Self::find_chunk`], from the notes of the scan that found the
+    /// value when it is among them.
+    fn chunk_noted(
+        &mut self,
+        ns: u8,
+        key: &[u8],
+        chunk: u8,
+        noted: &Noted,
+    ) -> Result<Option<(At, Entry)>> {
+        match noted.iter().flatten().find(|(n, _, _)| *n == chunk) {
+            Some(&(_, at, e)) => Ok(Some((at, e))),
+            None => self.find_chunk(ns, key, chunk),
+        }
+    }
+
     /// The `stored` data bytes that follow the header at `at`, checked
     /// against `crc`, the first `out.len()` of them into `out`: all of a
     /// blob's, all but the NUL of a string's. They lie in one run, so the
@@ -649,10 +664,7 @@ impl<F: Flash> Nvs<F> {
                 let mut done = 0usize;
                 for c in 0..count {
                     let chunk = start.wrapping_add(c);
-                    let found = match noted.iter().flatten().find(|(n, _, _)| *n == chunk) {
-                        Some(&(_, cat, ce)) => Some((cat, ce)),
-                        None => self.find_chunk(ns, key.as_bytes(), chunk)?,
-                    };
+                    let found = self.chunk_noted(ns, key.as_bytes(), chunk, &noted)?;
                     let Some((cat, ce)) = found else {
                         return Err(Error::Corrupt);
                     };
@@ -751,14 +763,19 @@ impl<F: Flash> Nvs<F> {
     /// lost its power before its index was down, or the whole new version
     /// of one that lost it before the old version was erased. Left alone,
     /// either answers for the next version written under its chunk numbers.
-    fn only_value(&mut self, ns: u8, key: &[u8]) -> Result<Option<(At, Entry)>> {
+    /// The value's own chunks are noted on the way, as a `get` notes them.
+    fn only_value(&mut self, ns: u8, key: &[u8], noted: &mut Noted) -> Result<Option<(At, Entry)>> {
         let mut value: Option<(At, Entry)> = None;
         let mut twice = false;
         let mut seen = ChunkSet::default();
         self.scan(|at, e| {
             if e.ns() == ns && e.is_key(key) {
                 if e.ty() == TYPE_BLOB_DATA {
-                    twice |= !seen.insert(e.chunk());
+                    if !seen.insert(e.chunk()) {
+                        twice = true;
+                    } else if let Some(free) = noted.iter_mut().find(|slot| slot.is_none()) {
+                        *free = Some((e.chunk(), at, *e));
+                    }
                 } else if value.is_none() {
                     value = Some((at, *e));
                 } else {
@@ -1230,23 +1247,28 @@ impl<F: Flash> Nvs<F> {
     }
 
     fn remove_in(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
-        let Some((at, e)) = self.only_value(ns, key)? else {
+        let mut noted: Noted = [None; NOTED];
+        let Some((at, e)) = self.only_value(ns, key, &mut noted)? else {
             return Ok(false);
         };
-        if e.ty() == TYPE_BLOB_IDX {
-            let count = e.0[28];
-            let start = e.0[29];
-            // the index first, so a reader never sees an index without its chunks
-            self.mark(at.page, at.index, ENTRY_ERASED)?;
-            for c in 0..count {
-                if let Some((cat, ce)) = self.find_chunk(ns, key, start.wrapping_add(c))? {
-                    self.erase_span(cat, &ce)?;
-                }
-            }
-        } else {
-            self.erase_span(at, &e)?;
-        }
+        self.erase_value(ns, key, at, &e, &noted)?;
         Ok(true)
+    }
+
+    /// Mark the value named by the entry at `at` erased, its chunks too.
+    fn erase_value(&mut self, ns: u8, key: &[u8], at: At, e: &Entry, noted: &Noted) -> Result<()> {
+        if e.ty() != TYPE_BLOB_IDX {
+            return self.erase_span(at, e);
+        }
+        // the index first, so a reader never sees an index without its chunks
+        self.mark(at.page, at.index, ENTRY_ERASED)?;
+        for c in 0..e.0[28] {
+            let chunk = e.0[29].wrapping_add(c);
+            if let Some((cat, ce)) = self.chunk_noted(ns, key, chunk, noted)? {
+                self.erase_span(cat, &ce)?;
+            }
+        }
+        Ok(())
     }
 
     /// Store `value` as a blob under `key` in `ns`, replacing what was
@@ -1277,7 +1299,8 @@ impl<F: Flash> Nvs<F> {
         self.settle()?;
         let ns = self.namespace_index_or_create(ns)?;
         // the value there now decides the new version's chunk numbers
-        let old = self.only_value(ns, key)?;
+        let mut noted: Noted = [None; NOTED];
+        let old = self.only_value(ns, key, &mut noted)?;
         let start = match old {
             Some((_, e)) if e.ty() == TYPE_BLOB_IDX => e.0[29] ^ 0x80,
             _ => 0,
@@ -1299,26 +1322,17 @@ impl<F: Flash> Nvs<F> {
         // the new index is down: the old value goes, index first. Making
         // room may have compacted the page it was on; it is still in front
         // of the new one, wherever it went
-        let old = if old.is_some() && self.compactions != compactions {
-            self.find_not_chunk(ns, key)?
-        } else {
-            old
+        let Some((mut at, mut e)) = old else {
+            return Ok(());
         };
-        if let Some((at, e)) = old {
-            if e.ty() == TYPE_BLOB_IDX {
-                let count = e.0[28];
-                let old_start = e.0[29];
-                self.mark(at.page, at.index, ENTRY_ERASED)?;
-                for c in 0..count {
-                    if let Some((cat, ce)) = self.find_chunk(ns, key, old_start.wrapping_add(c))? {
-                        self.erase_span(cat, &ce)?;
-                    }
-                }
-            } else {
-                self.erase_span(at, &e)?;
-            }
+        if self.compactions != compactions {
+            noted = [None; NOTED];
+            let Some(moved) = self.find_not_chunk(ns, key)? else {
+                return Ok(());
+            };
+            (at, e) = moved;
         }
-        Ok(())
+        self.erase_value(ns, key, at, &e, &noted)
     }
 
     /// The chunks of `value` numbered from `start`, then its index;
