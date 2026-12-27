@@ -919,6 +919,7 @@ impl<F: Flash> Nvs<F> {
         let bitmap = self.bitmap(victim)?;
         let mut i = 0u32;
         let mut free = 0u32;
+        let mut run = Run([0; 8 * ENTRY_SIZE as usize]);
         loop {
             i = Self::next_in(&bitmap, i, ENTRY_WRITTEN);
             if i >= ENTRIES_PER_PAGE {
@@ -929,18 +930,17 @@ impl<F: Flash> Nvs<F> {
                 index: i,
             })?;
             let span = e.span().clamp(1, ENTRIES_PER_PAGE - i);
-            for k in 0..span {
-                let mut raw = [0u8; ENTRY_SIZE as usize];
-                self.flash.read(
-                    victim * PAGE_SIZE + ENTRIES_OFFSET + (i + k) * ENTRY_SIZE,
-                    &mut raw,
-                )?;
-                self.flash.write(
-                    target * PAGE_SIZE + ENTRIES_OFFSET + (free + k) * ENTRY_SIZE,
-                    &raw,
-                )?;
-                self.mark(target, free + k, ENTRY_WRITTEN)?;
+            // header and data in runs of up to eight entries, the data's
+            // marks before the header's
+            let from = victim * PAGE_SIZE + ENTRIES_OFFSET + i * ENTRY_SIZE;
+            let to = target * PAGE_SIZE + ENTRIES_OFFSET + free * ENTRY_SIZE;
+            let bytes = span * ENTRY_SIZE;
+            for at in (0..bytes).step_by(run.0.len()) {
+                let run = &mut run.0[..(bytes - at).min(8 * ENTRY_SIZE) as usize];
+                self.flash.read(from + at, run)?;
+                self.flash.write(to + at, run)?;
             }
+            self.mark_run(target, free, span, ENTRY_WRITTEN)?;
             free += span;
             i += span;
         }
