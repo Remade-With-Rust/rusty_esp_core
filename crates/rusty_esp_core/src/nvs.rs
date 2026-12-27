@@ -898,7 +898,43 @@ impl<F: Flash> Nvs<F> {
         let crc = crc32(&h[4..28]);
         h[28..32].copy_from_slice(&crc.to_le_bytes());
         self.flash.write(page * PAGE_SIZE, &h)?;
-        self.index_pages()
+        self.reindex(page)
+    }
+
+    /// Take in the header just written to `page`, read back and checked:
+    /// only that page's place in the index can have changed.
+    fn reindex(&mut self, page: u32) -> Result<()> {
+        let h = self.header(page)?;
+        let bit = 1 << page;
+        let new = (self.active | self.full) & bit == 0;
+        // a page new to the index is the newest, unless the sequence wrapped
+        let last = !new || self.max_seq.is_none_or(|m| h.seq > m);
+        let set = match h.state {
+            STATE_ACTIVE if last => &mut self.active,
+            STATE_FULL if last => &mut self.full,
+            _ => return self.index_pages(),
+        };
+        *set |= bit;
+        if h.state == STATE_FULL {
+            self.active &= !bit;
+        }
+        if new {
+            self.order[self.ordered] = page;
+            self.ordered += 1;
+            self.max_seq = Some(h.seq);
+        }
+        Ok(())
+    }
+
+    /// Take `page`, erased, out of the index.
+    fn unindex(&mut self, page: u32) {
+        let pages = &mut self.order[..self.ordered];
+        if let Some(i) = pages.iter().position(|&p| p == page) {
+            pages.copy_within(i + 1.., i);
+            self.ordered -= 1;
+        }
+        self.active &= !(1 << page);
+        self.full &= !(1 << page);
     }
 
     /// Reclaim the erased entries of one full page, into the reserve page
@@ -957,7 +993,7 @@ impl<F: Flash> Nvs<F> {
         self.compactions = self.compactions.wrapping_add(1);
         self.ns_cache = None;
         self.verified = [[0; 2]; VERIFIED_PAGES];
-        self.index_pages()?;
+        self.unindex(victim);
         Ok(target)
     }
 
@@ -1083,7 +1119,7 @@ impl<F: Flash> Nvs<F> {
     fn mark_full(&mut self, page: u32) -> Result<()> {
         self.flash
             .write(page * PAGE_SIZE, &STATE_FULL.to_le_bytes())?;
-        self.index_pages()
+        self.reindex(page)
     }
 
     /// The active page with at least `entries` free slots, moving to a
