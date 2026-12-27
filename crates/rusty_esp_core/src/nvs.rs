@@ -255,6 +255,9 @@ pub struct Nvs<F: Flash> {
     /// bit each, for the first [`VERIFIED_PAGES`] pages (W17); cleared by
     /// every method that writes.
     verified: [[u64; 2]; VERIFIED_PAGES],
+    /// Compactions so far: an [`At`] taken before one may name a page that
+    /// has been erased since.
+    compactions: u32,
 }
 
 impl<F: Flash> core::fmt::Debug for Nvs<F> {
@@ -286,6 +289,7 @@ impl<F: Flash> Nvs<F> {
             ordered: 0,
             ns_cache: None,
             verified: [[0; 2]; VERIFIED_PAGES],
+            compactions: 0,
         };
         nvs.index_pages()?;
         Ok(nvs)
@@ -776,6 +780,7 @@ impl<F: Flash> Nvs<F> {
             i += span;
         }
         self.flash.erase_page(victim * PAGE_SIZE)?;
+        self.compactions = self.compactions.wrapping_add(1);
         self.ns_cache = None;
         self.verified = [[0; 2]; VERIFIED_PAGES];
         self.index_pages()?;
@@ -972,6 +977,7 @@ impl<F: Flash> Nvs<F> {
             Some((_, e)) if e.ty() == TYPE_BLOB_IDX => e.0[29] ^ 0x80,
             _ => 0,
         };
+        let compactions = self.compactions;
         let mut written: u8 = 0;
         match self.write_blob(ns, key, value, start, &mut written) {
             Ok(()) => {}
@@ -985,7 +991,14 @@ impl<F: Flash> Nvs<F> {
                 return Err(e);
             }
         }
-        // the new index is down: the old value goes, index first
+        // the new index is down: the old value goes, index first. Making
+        // room may have compacted the page it was on; it is still in front
+        // of the new one, wherever it went
+        let old = if old.is_some() && self.compactions != compactions {
+            self.find_not_chunk(ns, key)?
+        } else {
+            old
+        };
         if let Some((at, e)) = old {
             if e.ty() == TYPE_BLOB_IDX {
                 let count = e.0[28];
@@ -1610,6 +1623,86 @@ mod tests {
         assert_eq!(out, [5u8; 32]);
         assert!(kv.remove("mid.devkey").unwrap());
         assert_eq!(kv.get("bad key!", &mut out), Err(Error::InvalidFormat));
+    }
+
+    /// Flash that loses its power after a number of writes and erases:
+    /// every one after that fails and leaves the bytes as they are.
+    struct CutFlash {
+        ram: RamFlash,
+        left: usize,
+    }
+
+    impl CutFlash {
+        fn spend(&mut self) -> Result<()> {
+            self.left = self.left.checked_sub(1).ok_or(Error::Hardware)?;
+            Ok(())
+        }
+    }
+
+    impl Flash for CutFlash {
+        fn len(&self) -> u32 {
+            self.ram.len()
+        }
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<()> {
+            self.ram.read(offset, buf)
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
+            self.spend()?;
+            self.ram.write(offset, data)
+        }
+        fn erase_page(&mut self, offset: u32) -> Result<()> {
+            self.spend()?;
+            self.ram.erase_page(offset)
+        }
+    }
+
+    /// `op` on `image` with the power lost after every possible number of
+    /// writes: `check` gets what each left on the flash. Returns the cuts.
+    fn at_every_cut(
+        image: &[u8],
+        op: impl Fn(&mut Nvs<CutFlash>) -> Result<()>,
+        mut check: impl FnMut(usize, &[u8]),
+    ) -> usize {
+        for left in 0.. {
+            let ram = RamFlash::from_image(image);
+            let mut nvs = Nvs::open(CutFlash { ram, left }).unwrap();
+            let done = op(&mut nvs).is_ok();
+            check(left, &nvs.into_flash().ram.0);
+            if done {
+                return left;
+            }
+        }
+        unreachable!()
+    }
+
+    /// A partition of `pages` with a value written once and one rewritten
+    /// `rounds` times.
+    fn used(pages: usize, rounds: usize) -> Vec<u8> {
+        let mut nvs = Nvs::open(RamFlash::blank(pages)).unwrap();
+        nvs.put_blob("janus", "cold", &[0xC0; 200]).unwrap();
+        for i in 0..rounds {
+            nvs.put_blob("janus", "hot", &[i as u8; 322]).unwrap();
+        }
+        nvs.into_flash().0
+    }
+
+    /// A value whose page is compacted to make room for its own new version
+    /// is still replaced: the old one must be found where it went, not where
+    /// it was. Every number of rewrites before it, so that some of them put
+    /// the compaction exactly there.
+    #[test]
+    fn a_value_moved_by_its_own_rewrite_is_still_replaced() {
+        for rounds in 0..60 {
+            let mut nvs = Nvs::open(RamFlash::from_image(&used(3, rounds))).unwrap();
+            for v in [1u8, 2, 3] {
+                nvs.put_blob("janus", "cold", &[v; 200]).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [v; 200],
+                    "after {rounds} rewrites of the other"
+                );
+            }
+        }
     }
 
     #[test]
