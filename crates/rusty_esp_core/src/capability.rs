@@ -237,16 +237,30 @@ impl Declared {
             Status::Available | Status::Preview => !self.backing.is_empty(),
             Status::Planned => self.backing.is_empty(),
         };
-        let clean = self
-            .backing
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let clean = self.backing.bytes().all(in_a_crate_name);
         if ok && clean {
             Ok(())
         } else {
             Err(Error::InvalidFormat)
         }
     }
+}
+
+/// True for the bytes of a crate's name: ASCII letters, digits, `_`, `-`.
+fn in_a_crate_name(b: u8) -> bool {
+    /// A bit for each of them.
+    const NAME: [u32; 8] = {
+        let mut set = [0u32; 8];
+        let mut b = 0u8;
+        while b < 128 {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                set[(b / 32) as usize] |= 1 << (b % 32);
+            }
+            b += 1;
+        }
+        set
+    };
+    NAME[usize::from(b / 32)] & (1 << (b % 32)) != 0
 }
 
 /// The Espressif part the firmware runs on.
@@ -501,10 +515,7 @@ impl ParsedDeclared {
             Status::Available | Status::Preview => !self.backing.is_empty(),
             Status::Planned => self.backing.is_empty(),
         };
-        let clean = self
-            .backing
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let clean = self.backing.bytes().all(in_a_crate_name);
         if ok && clean {
             Ok(())
         } else {
@@ -748,6 +759,14 @@ mod tests {
             let mut long = alloc::string::String::from("x").repeat(256);
             long.push_str(tag);
             assert_eq!(Capability::parse(&long), None);
+        }
+    }
+
+    #[test]
+    fn a_crate_name_is_letters_digits_and_two_marks() {
+        for b in 0..=255u8 {
+            let named = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            assert_eq!(in_a_crate_name(b), named, "{b}");
         }
     }
 
