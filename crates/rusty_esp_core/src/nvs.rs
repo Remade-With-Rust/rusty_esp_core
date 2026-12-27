@@ -226,6 +226,20 @@ impl Entry {
     }
 }
 
+/// Eight entries read together, on a word boundary.
+#[repr(align(4))]
+struct Run([u8; 8 * ENTRY_SIZE as usize]);
+
+impl Run {
+    /// True when `count` entries from the `first` of the eight are `0xFF`
+    /// throughout.
+    fn is_blank(&self, first: u32, count: u32) -> bool {
+        self.0[(first * ENTRY_SIZE) as usize..((first + count) * ENTRY_SIZE) as usize]
+            .chunks_exact(16)
+            .all(|four| <[u8; 16]>::try_from(four).is_ok_and(|w| u128::from_le_bytes(w) == !0))
+    }
+}
+
 /// Where an entry sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct At {
@@ -258,6 +272,11 @@ pub struct Nvs<F: Flash> {
     /// Compactions so far: an [`At`] taken before one may name a page that
     /// has been erased since.
     compactions: u32,
+    /// Pages whose empty slots are known to be blank, one bit each. NOR
+    /// flash only clears bits, so a slot a power loss left half used (its
+    /// bytes down, its bitmap not) must not be written again; a page is
+    /// checked before the first append since the partition was opened.
+    blank_tail: u64,
 }
 
 impl<F: Flash> core::fmt::Debug for Nvs<F> {
@@ -290,6 +309,7 @@ impl<F: Flash> Nvs<F> {
             ns_cache: None,
             verified: [[0; 2]; VERIFIED_PAGES],
             compactions: 0,
+            blank_tail: 0,
         };
         nvs.index_pages()?;
         Ok(nvs)
@@ -660,12 +680,43 @@ impl<F: Flash> Nvs<F> {
         self.flash.write(page * PAGE_SIZE + word, &w)
     }
 
-    /// The first empty slot of `page`, or `ENTRIES_PER_PAGE` when full.
+    /// The slot the next entry of `page` goes to, or `ENTRIES_PER_PAGE`
+    /// when it is full: the first empty one, with only blank slots after it.
+    ///
+    /// A write that lost its power leaves slots with bytes in them behind
+    /// the last entry: marked (a value's data goes down before its header)
+    /// or not. The first time a page is asked for since the partition was
+    /// opened, those are marked erased and stepped over, as ESP-IDF does
+    /// when it loads a page; writing into them would `AND` two values.
     fn next_free(&mut self, page: u32) -> Result<u32> {
         let bitmap = self.bitmap(page)?;
-        Ok((0..ENTRIES_PER_PAGE)
+        let free = (0..ENTRIES_PER_PAGE)
             .find(|&i| Self::entry_state(&bitmap, i) == ENTRY_EMPTY)
-            .unwrap_or(ENTRIES_PER_PAGE))
+            .unwrap_or(ENTRIES_PER_PAGE);
+        if self.blank_tail & (1 << page) != 0 {
+            return Ok(free);
+        }
+        let mut end = (free..ENTRIES_PER_PAGE)
+            .rev()
+            .find(|&i| Self::entry_state(&bitmap, i) != ENTRY_EMPTY)
+            .map_or(free, |i| i + 1);
+        let mut run = Run([0; 8 * ENTRY_SIZE as usize]);
+        for first in (free..ENTRIES_PER_PAGE).step_by(8) {
+            let slots = (ENTRIES_PER_PAGE - first).min(8);
+            self.flash.read(
+                page * PAGE_SIZE + ENTRIES_OFFSET + first * ENTRY_SIZE,
+                &mut run.0[..(slots * ENTRY_SIZE) as usize],
+            )?;
+            if !run.is_blank(0, slots) {
+                let last = (0..slots).rev().find(|&slot| !run.is_blank(slot, 1));
+                end = end.max(first + last.map_or(0, |slot| slot + 1));
+            }
+        }
+        for index in free..end {
+            self.mark(page, index, ENTRY_ERASED)?;
+        }
+        self.blank_tail |= 1 << page;
+        Ok(end)
     }
 
     /// The active page, if there is one.
@@ -709,12 +760,27 @@ impl<F: Flash> Nvs<F> {
         Ok(page)
     }
 
+    /// True when every byte of `page` is `0xFF`.
+    fn is_blank(&mut self, page: u32) -> Result<bool> {
+        let mut run = Run([0; 8 * ENTRY_SIZE as usize]);
+        for at in (0..PAGE_SIZE).step_by(run.0.len()) {
+            self.flash.read(page * PAGE_SIZE + at, &mut run.0)?;
+            if !run.is_blank(0, 8) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// `page`, free, becomes the active page with the next sequence number
-    /// (erased first unless blank).
+    /// (erased first unless blank, all of it: an erase cut short can leave
+    /// a blank header over old bytes).
     fn start_page(&mut self, page: u32, state: u32, max_seq: Option<u32>) -> Result<()> {
-        if state != STATE_UNINITIALIZED {
+        let known = self.blank_tail & (1 << page) != 0;
+        if state != STATE_UNINITIALIZED || !(known || self.is_blank(page)?) {
             self.flash.erase_page(page * PAGE_SIZE)?;
         }
+        self.blank_tail |= 1 << page;
         let seq = max_seq.map_or(0, |m| m.wrapping_add(1));
         let mut h = [0xFFu8; 32];
         h[0..4].copy_from_slice(&STATE_ACTIVE.to_le_bytes());
@@ -780,6 +846,7 @@ impl<F: Flash> Nvs<F> {
             i += span;
         }
         self.flash.erase_page(victim * PAGE_SIZE)?;
+        self.blank_tail |= 1 << victim;
         self.compactions = self.compactions.wrapping_add(1);
         self.ns_cache = None;
         self.verified = [[0; 2]; VERIFIED_PAGES];
@@ -801,6 +868,11 @@ impl<F: Flash> Nvs<F> {
     /// [`Self::compact`] guarantees for one page.
     pub fn scrub(&mut self) -> Result<u32> {
         let mut scrubbed = 0;
+        // what a cut-off write left behind the last entry is stale too, and
+        // must not be taken for entries when its page is compacted
+        if let Some(active) = self.active_page()? {
+            self.next_free(active)?;
+        }
         loop {
             let mut stale = false;
             for page in 0..self.pages {
@@ -835,7 +907,10 @@ impl<F: Flash> Nvs<F> {
             let Some((page, state)) = target else {
                 return Err(Error::BufferTooSmall { needed: 0 });
             };
-            self.compact(page, state, max_seq)?;
+            if let Err(e) = self.compact(page, state, max_seq) {
+                self.blank_tail = 0;
+                return Err(e);
+            }
             scrubbed += 1;
         }
     }
@@ -969,8 +1044,16 @@ impl<F: Flash> Nvs<F> {
         if value.is_empty() || value.len() > 0xFFFF * 64 {
             return Err(Error::InvalidFormat);
         }
-        let ns = self.namespace_index_or_create(ns.as_bytes())?;
-        let key = key.as_bytes();
+        let done = self.put_blob_in(ns.as_bytes(), key.as_bytes(), value);
+        if done.is_err() {
+            // whatever the failure left is looked for before the next append
+            self.blank_tail = 0;
+        }
+        done
+    }
+
+    fn put_blob_in(&mut self, ns: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
+        let ns = self.namespace_index_or_create(ns)?;
         // the value there now decides the new version's chunk numbers
         let old = self.find_not_chunk(ns, key)?;
         let start = match old {
@@ -1703,6 +1786,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The slots a cut-off write dirtied are not written into again.
+    #[test]
+    fn a_write_after_a_power_loss_reads_back() {
+        let image = used(3, 3);
+        let cuts = at_every_cut(
+            &image,
+            |nvs| nvs.put_blob("janus", "new", &[0x0F; 300]),
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                nvs.put_blob("janus", "next", &[0xF0; 300]).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "next").unwrap(),
+                    [0xF0; 300],
+                    "cut {cut}"
+                );
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [0xC0; 200],
+                    "cut {cut}"
+                );
+            },
+        );
+        assert!(cuts > 4, "{cuts} cuts");
+    }
+
+    /// `scrub`, which the next boot may do before any write, neither takes
+    /// what a cut-off write left for entries nor leaves its bytes there.
+    #[test]
+    fn a_scrub_after_a_power_loss_keeps_the_partition_readable() {
+        let image = used(4, 3);
+        at_every_cut(
+            &image,
+            |nvs| {
+                nvs.put_blob(
+                    "janus",
+                    "new",
+                    b"the-passphrase-that-was-cut-off-in-the-middle",
+                )
+            },
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                nvs.scrub().unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [0xC0; 200],
+                    "cut {cut}"
+                );
+                assert_eq!(
+                    get(&mut nvs, "janus", "hot").unwrap(),
+                    [2; 322],
+                    "cut {cut}"
+                );
+            },
+        );
+    }
+
+    /// An erase cut short can leave a blank header over old bytes: such a
+    /// page is erased before it is used.
+    #[test]
+    fn a_page_with_a_blank_header_over_old_bytes_is_erased_first() {
+        let mut flash = RamFlash::blank(3);
+        flash.0[64 + 3 * 32] = 0x12;
+        let mut nvs = Nvs::open(flash).unwrap();
+        nvs.put_blob("janus", "a", &[0xFF; 300]).unwrap();
+        assert_eq!(get(&mut nvs, "janus", "a").unwrap(), [0xFF; 300]);
     }
 
     #[test]
