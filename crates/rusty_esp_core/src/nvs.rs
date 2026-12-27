@@ -465,26 +465,34 @@ impl<F: Flash> Nvs<F> {
 
     fn entry(&mut self, at: At) -> Result<Entry> {
         let mut e = Entry([0u8; 32]);
+        self.read_entry(at, &mut e)?;
+        Ok(e)
+    }
+
+    fn read_entry(&mut self, at: At, e: &mut Entry) -> Result<()> {
         self.flash.read(
             at.page * PAGE_SIZE + ENTRIES_OFFSET + at.index * ENTRY_SIZE,
             &mut e.0,
-        )?;
-        Ok(e)
+        )
     }
 
     /// Visit every written entry header, oldest page first, in order;
     /// data entries are stepped over by their header's span. The visitor
     /// returns `true` to stop.
     fn scan(&mut self, mut visit: impl FnMut(At, &Entry) -> bool) -> Result<()> {
+        // every header and every bitmap is read into the same two places
+        let mut e = Entry([0u8; 32]);
+        let mut bitmap = [0u8; 32];
         for i in 0..self.ordered {
             let page = self.order[i];
-            let bitmap = self.bitmap(page)?;
+            self.flash
+                .read(page * PAGE_SIZE + BITMAP_OFFSET, &mut bitmap)?;
             let mut index = 0u32;
             while index < ENTRIES_PER_PAGE {
                 match Self::entry_state(&bitmap, index) {
                     ENTRY_WRITTEN => {
                         let at = At { page, index };
-                        let e = self.entry(at)?;
+                        self.read_entry(at, &mut e)?;
                         // a header that has been checked is not checked
                         // again (W17): the flash cannot have changed under
                         // it since
