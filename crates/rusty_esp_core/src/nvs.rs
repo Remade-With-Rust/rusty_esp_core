@@ -266,6 +266,8 @@ pub struct Nvs<F: Flash> {
     /// after every write to one.
     active: u64,
     full: u64,
+    /// The highest sequence number among them, once there is one.
+    max_seq: Option<u32>,
     /// The last namespace resolved: its name, the name's length, its index.
     /// What a scan would answer while the partition is unchanged; every
     /// method that writes clears it (W2 of the optimization campaign).
@@ -316,6 +318,7 @@ impl<F: Flash> Nvs<F> {
             ordered: 0,
             active: 0,
             full: 0,
+            max_seq: None,
             ns_cache: None,
             verified: [[0; 2]; VERIFIED_PAGES],
             compactions: 0,
@@ -378,6 +381,7 @@ impl<F: Flash> Nvs<F> {
         self.ordered = n;
         self.active = active;
         self.full = full;
+        self.max_seq = n.checked_sub(1).map(|last| seqs[last]);
         Ok(())
     }
 
@@ -847,28 +851,21 @@ impl<F: Flash> Nvs<F> {
     /// erased entries is compacted into it ([`Self::compact`]), and the
     /// compacted page comes back as the active one.
     fn activate_page(&mut self) -> Result<u32> {
-        let mut free = 0u32;
-        let mut first = None;
-        let mut max_seq = None;
-        for page in 0..self.pages {
-            let h = self.header(page)?;
-            if h.state == STATE_ACTIVE || h.state == STATE_FULL {
-                max_seq = Some(max_seq.map_or(h.seq, |m: u32| m.max(h.seq)));
-            } else {
-                free += 1;
-                if first.is_none() {
-                    first = Some((page, h.state));
-                }
-            }
-        }
-        let Some((page, state)) = first else {
+        let mut free = self.free_pages();
+        let Some(page) = free.next() else {
             return Err(Error::BufferTooSmall { needed: 0 });
         };
-        if free < 2 {
-            return self.compact(page, state, max_seq);
+        if free.next().is_none() {
+            return self.compact(page);
         }
-        self.start_page(page, state, max_seq)?;
+        self.start_page(page)?;
         Ok(page)
+    }
+
+    /// The pages that hold no data.
+    fn free_pages(&self) -> impl Iterator<Item = u32> + use<F> {
+        let data = self.active | self.full;
+        (0..self.pages).filter(move |page| data & (1 << page) == 0)
     }
 
     /// True when every byte of `page` is `0xFF`.
@@ -886,13 +883,14 @@ impl<F: Flash> Nvs<F> {
     /// `page`, free, becomes the active page with the next sequence number
     /// (erased first unless blank, all of it: an erase cut short can leave
     /// a blank header over old bytes).
-    fn start_page(&mut self, page: u32, state: u32, max_seq: Option<u32>) -> Result<()> {
+    fn start_page(&mut self, page: u32) -> Result<()> {
+        let state = self.header(page)?.state;
         let known = self.blank_tail & (1 << page) != 0;
         if state != STATE_UNINITIALIZED || !(known || self.is_blank(page)?) {
             self.flash.erase_page(page * PAGE_SIZE)?;
         }
         self.blank_tail |= 1 << page;
-        let seq = max_seq.map_or(0, |m| m.wrapping_add(1));
+        let seq = self.max_seq.map_or(0, |m| m.wrapping_add(1));
         let mut h = [0xFFu8; 32];
         h[0..4].copy_from_slice(&STATE_ACTIVE.to_le_bytes());
         h[4..8].copy_from_slice(&seq.to_le_bytes());
@@ -910,10 +908,10 @@ impl<F: Flash> Nvs<F> {
     /// is erased and is the new reserve. Until that erase every value is in
     /// flash twice, identical. `Err(BufferTooSmall)` when no full page has
     /// anything to reclaim: the partition is truly full.
-    fn compact(&mut self, target: u32, target_state: u32, max_seq: Option<u32>) -> Result<u32> {
+    fn compact(&mut self, target: u32) -> Result<u32> {
         let mut victim: Option<(u32, u32)> = None;
         for page in 0..self.pages {
-            if self.header(page)?.state != STATE_FULL {
+            if self.full & (1 << page) == 0 {
                 continue;
             }
             let bitmap = self.bitmap(page)?;
@@ -925,7 +923,7 @@ impl<F: Flash> Nvs<F> {
         let Some((victim, _)) = victim else {
             return Err(Error::BufferTooSmall { needed: 0 });
         };
-        self.start_page(target, target_state, max_seq)?;
+        self.start_page(target)?;
         let bitmap = self.bitmap(victim)?;
         let mut i = 0u32;
         let mut free = 0u32;
@@ -1053,8 +1051,7 @@ impl<F: Flash> Nvs<F> {
         loop {
             let mut stale = false;
             for page in 0..self.pages {
-                let state = self.header(page)?.state;
-                if state != STATE_ACTIVE && state != STATE_FULL {
+                if (self.active | self.full) & (1 << page) == 0 {
                     continue;
                 }
                 let bitmap = self.bitmap(page)?;
@@ -1071,20 +1068,10 @@ impl<F: Flash> Nvs<F> {
             if let Some(active) = self.active_page() {
                 self.mark_full(active)?;
             }
-            let mut target = None;
-            let mut max_seq = None;
-            for page in 0..self.pages {
-                let h = self.header(page)?;
-                if h.state == STATE_ACTIVE || h.state == STATE_FULL {
-                    max_seq = Some(max_seq.map_or(h.seq, |m: u32| m.max(h.seq)));
-                } else if target.is_none() {
-                    target = Some((page, h.state));
-                }
-            }
-            let Some((page, state)) = target else {
+            let Some(page) = self.free_pages().next() else {
                 return Err(Error::BufferTooSmall { needed: 0 });
             };
-            if let Err(e) = self.compact(page, state, max_seq) {
+            if let Err(e) = self.compact(page) {
                 self.blank_tail = 0;
                 self.settled = false;
                 return Err(e);
