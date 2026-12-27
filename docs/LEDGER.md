@@ -543,3 +543,69 @@ the laptop did not join it.
 ## NVS compaction: a full partition reclaims a page (2026-10-04)
 
 E3's C16 refused its owner's adoption with `CODE_STORE`: the bench XIAO's 3-page identity partition had both usable pages full — X9's four adoptions and the setup sessions had left 209 erased entries and 10 free, and `nvs` did no garbage collection. `put` now compacts when the pages are full: the full page with the most erased entries has its live entries copied, header and span together, into the reserve page, which becomes the active page with the next sequence number; the old page is erased and is the new reserve. Until that erase every value is in flash twice, identical. Two tests: 60 rewrites of a 322-byte record on a 3-page partition with the device key read back every round, and a truly full partition still refusing with its values intact. The run after it adopted at roster 7.
+
+## NVS and the manifest: fewer instructions, five power-loss bugs (2026-12-27)
+
+Host only: no board ran this. One bench source, two exact counters: an RV32IMAC
+simulator (the C6's instruction set) and callgrind on x86-64. Verdicts are RV32
+at `opt-level = "s"`; `z` and `3` were counted for every step. Outputs, flash
+images and error codes are hashed outside the counted region and equal at every
+step. Flash is a `Vec`, so flash calls are counted apart: on a chip each is a
+ROM routine with the cache held off. Each commit carries its own counts.
+
+| instrument | before | after | s | z | 3 | flash calls |
+|---|---:|---:|---:|---:|---:|---:|
+| boot: 5 opens, 11 keys read | 88,202 | 73,107 | -17.1 % | -44.8 % | -12.1 % | 165 -> 155 |
+| 40 adoptions on 3 pages, 4 compactions | 2,559,581 | 1,201,567 | -53.1 % | -59.7 % | -43.7 % | 5,957 -> 2,151 |
+| 70 mixed operations, 1 B to 12 KB, 8 pages | 3,959,449 | 1,993,158 | -49.7 % | -58.2 % | -40.3 % | 13,049 -> 2,942 |
+| `scrub`: 1 with work, 10 without | 116,452 | 212,407 | **+82.4 %** | +62.2 % | +138.8 % | 402 -> 298 |
+| manifest out, 3 devices | 36,279 | 30,215 | -16.7 % | -18.6 % | -6.5 % | |
+| manifest in, 5 with 2 refused | 99,568 | 80,844 | -18.8 % | -25.5 % | -15.5 % | |
+
+`scrub` costs more because it now looks at the active page's free slots (bug 2);
+with the bugs fixed and nothing else it was 288,826.
+
+**Where the work was**
+
+| vein | commits | adoptions, step by step |
+|---|---|---|
+| a page's bitmap read slot by slot | first free slot, erased count, runs of erased slots | -7.0, -11.8, -17.8 % |
+| a value moved entry by entry | read in one run, written in runs, compacted in runs | -3.4, -7.0, +0.1 % (`scrub` -2.5) |
+| page state read back from flash | bitmap word, active page, page choice, index | -0.7, -6.9, -0.5, -0.9 % |
+| facts found, then found again | checked headers and the namespace, a value's chunks | -12.7, -3.5 % |
+| an entry copied and searched to be judged | CRC in place, key compare, one buffer per scan | -2.6, -2.6, -1.5 % |
+| manifest: pairs and searches | duplicates by bit set, tag by a key | (out) -2.7, -13.3 % |
+| manifest: bytes and lines | crate name by bit set, plain split | (in) +0.05, -9.5 % |
+
+What pays for it: an open that only reads spends about 130 instructions more on
+the page sets (+0.8 % of boot, inside the -17.1 %). The crate-name set is flat
+on "in" at `s`, -1.3 % on "out", and -5.4 % on "in" at `z`. The CRC in place is
+1 to 2 % dearer on x86, where no NVS ships.
+
+**Bugs**, each test seen to fail without its fix:
+
+1. A value whose own rewrite compacted its page stayed as it was: the put said
+   Ok and the next get gave the old value.
+2. After a write cut short, the next one went into slots that had bytes in
+   them, and its value was `Corrupt`. A page with a blank header over old bytes
+   was used without an erase.
+3. A removal cut short could leave a page, and all keys behind it, `Corrupt`.
+4. After a put cut short, a later put could read back the cut one's bytes, or a
+   removed value come back.
+5. A compaction cut short left a second copy of its values and no free page:
+   removed values came back, or every later put was refused.
+
+Found by cutting the power at every write in the tests, not on a board.
+
+**Refuted**
+
+- Manifest lines from a table by capability: -2.3 % out at `s`, but +14.3 % out
+  and +6.0 % in at `z`, which firmwares ship. Not kept.
+- The CRC loop split by alignment: 0 instructions at `s`, `z` and `3` on RV32.
+- Page header, bitmap and mark buffers forced to a word boundary: 0.0 % at `s`,
+  boot +0.9 % and `scrub` +1.9 % at `z`.
+
+Gate: `cargo test --workspace`, clippy with `-D warnings`, fmt, and the four
+`no_std` checks CI runs. The `xiao-s3-kairos-tasks` firmware was not built here.
+`cargo test -p rusty_esp_core --no-default-features --features alloc` does not
+compile, before or after this: the tests need `std`, and CI does not run it.
