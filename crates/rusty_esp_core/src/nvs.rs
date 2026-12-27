@@ -764,16 +764,28 @@ impl<F: Flash> Nvs<F> {
     // ---- writing ---------------------------------------------------------
 
     /// Clear bits in the entry-state bitmap: the two bits of `index` to
-    /// `state`, through the aligned word that holds them.
+    /// `state`.
     fn mark(&mut self, page: u32, index: u32, state: u8) -> Result<()> {
-        let bit = index * 2;
-        let byte = BITMAP_OFFSET + bit / 8;
-        let word = byte & !3;
-        let mut w = [0u8; 4];
-        self.flash.read(page * PAGE_SIZE + word, &mut w)?;
-        let i = (byte - word) as usize;
-        w[i] &= !(0b11 << (bit & 7)) | (state << (bit & 7));
-        self.flash.write(page * PAGE_SIZE + word, &w)
+        self.mark_run(page, index, 1, state)
+    }
+
+    /// [`Self::mark`] for the `count` slots from `first`, a word of the
+    /// bitmap (sixteen slots) at a time and the last slots first: a value's
+    /// header is in front of its data, and must not be erased before it.
+    fn mark_run(&mut self, page: u32, first: u32, count: u32, state: u8) -> Result<()> {
+        let mut end = first + count;
+        while end > first {
+            let start = first.max((end - 1) & !15);
+            // two bits a slot, from `start` to `end` within their word
+            let slots = (!0u32 >> (32 - 2 * (end - start))) << (2 * (start % 16));
+            let at = page * PAGE_SIZE + BITMAP_OFFSET + start / 16 * 4;
+            let mut w = [0u8; 4];
+            self.flash.read(at, &mut w)?;
+            let word = u32::from_le_bytes(w) & (!slots | (u32::from(state) * 0x5555_5555));
+            self.flash.write(at, &word.to_le_bytes())?;
+            end = start;
+        }
+        Ok(())
     }
 
     /// The slot the next entry of `page` goes to, or `ENTRIES_PER_PAGE`
@@ -803,9 +815,7 @@ impl<F: Flash> Nvs<F> {
                 end = end.max(first + last.map_or(0, |slot| slot + 1));
             }
         }
-        for index in free..end {
-            self.mark(page, index, ENTRY_ERASED)?;
-        }
+        self.mark_run(page, free, end - free, ENTRY_ERASED)?;
         self.blank_tail |= 1 << page;
         Ok(end)
     }
@@ -1114,19 +1124,27 @@ impl<F: Flash> Nvs<F> {
     }
 
     /// Write `data` into the entries after `at` (already counted in the
-    /// caller's room), padded with `0xFF`, and mark them written.
+    /// caller's room), eight entries at a time and the last word padded with
+    /// `0xFF` as the rest of its entry already is, then mark them written.
+    /// The bytes go through the stack: `data` may be off the word boundary,
+    /// or in the flash itself.
     fn write_data(&mut self, at: At, data: &[u8]) -> Result<()> {
-        for (i, chunk) in data.chunks(ENTRY_SIZE as usize).enumerate() {
-            let index = at.index + 1 + i as u32;
-            let mut e = [0xFFu8; 32];
-            e[..chunk.len()].copy_from_slice(chunk);
-            self.flash.write(
-                at.page * PAGE_SIZE + ENTRIES_OFFSET + index * ENTRY_SIZE,
-                &e,
-            )?;
-            self.mark(at.page, index, ENTRY_WRITTEN)?;
+        let first = at.index + 1;
+        let mut to = at.page * PAGE_SIZE + ENTRIES_OFFSET + first * ENTRY_SIZE;
+        let mut run = Run([0xFF; 8 * ENTRY_SIZE as usize]);
+        for part in data.chunks(run.0.len()) {
+            let words = part.len().next_multiple_of(4);
+            run.0[..part.len()].copy_from_slice(part);
+            run.0[part.len()..words].fill(0xFF);
+            self.flash.write(to, &run.0[..words])?;
+            to += words as u32;
         }
-        Ok(())
+        self.mark_run(
+            at.page,
+            first,
+            data.len().div_ceil(ENTRY_SIZE as usize) as u32,
+            ENTRY_WRITTEN,
+        )
     }
 
     /// Mark the entries of the value at `at` erased: its header and, for a
@@ -1135,10 +1153,7 @@ impl<F: Flash> Nvs<F> {
     /// a header itself, and the page as corrupt from there on.
     fn erase_span(&mut self, at: At, e: &Entry) -> Result<()> {
         let span = e.span().min(ENTRIES_PER_PAGE - at.index);
-        for i in (0..span).rev() {
-            self.mark(at.page, at.index + i, ENTRY_ERASED)?;
-        }
-        Ok(())
+        self.mark_run(at.page, at.index, span, ENTRY_ERASED)
     }
 
     /// The namespace's index, creating the namespace when it is new.
