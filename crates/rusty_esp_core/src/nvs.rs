@@ -546,26 +546,38 @@ impl<F: Flash> Nvs<F> {
         Ok(found)
     }
 
-    /// Copy `len` data bytes that follow the header at `at` into `out`,
-    /// checking them against `crc`.
-    fn read_data(&mut self, at: At, len: usize, crc: u32, out: &mut [u8]) -> Result<()> {
+    /// The `stored` data bytes that follow the header at `at`, checked
+    /// against `crc`, the first `out.len()` of them into `out`: all of a
+    /// blob's, all but the NUL of a string's. They lie in one run, so the
+    /// whole words are read in one, straight to where they go. An `out` off
+    /// the word boundary gets them entry by entry instead: a flash driver
+    /// would have to bounce it, and `esp-storage` does that through 4 KB of
+    /// stack.
+    fn read_data(&mut self, at: At, stored: usize, crc: u32, out: &mut [u8]) -> Result<()> {
+        let first = at.index + 1;
+        if first as usize + stored.div_ceil(ENTRY_SIZE as usize) > ENTRIES_PER_PAGE as usize {
+            return Err(Error::Corrupt);
+        }
+        let from = at.page * PAGE_SIZE + ENTRIES_OFFSET + first * ENTRY_SIZE;
         let mut running = !0xFFFF_FFFFu32;
         let mut done = 0usize;
-        let mut index = at.index + 1;
-        while done < len {
-            if index >= ENTRIES_PER_PAGE {
-                return Err(Error::Corrupt);
+        while done < stored {
+            let rest = &mut out[done..];
+            let whole = rest.len() & !3;
+            if whole > 0 && rest.as_ptr() as usize % 4 == 0 {
+                self.flash.read(from + done as u32, &mut rest[..whole])?;
+                running = crc32_update(running, &rest[..whole]);
+                done += whole;
+            } else {
+                let mut e = Entry([0; ENTRY_SIZE as usize]);
+                let take = (stored - done).min(e.0.len());
+                self.flash
+                    .read(from + done as u32, &mut e.0[..take.next_multiple_of(4)])?;
+                running = crc32_update(running, &e.0[..take]);
+                let kept = take.min(rest.len());
+                rest[..kept].copy_from_slice(&e.0[..kept]);
+                done += take;
             }
-            let e = self.entry(At {
-                page: at.page,
-                index,
-            })?;
-            let take = (len - done).min(ENTRY_SIZE as usize);
-            out[done..done + take].copy_from_slice(&e.0[..take]);
-            // the CRC over the bytes as they stream past
-            running = crc32_update(running, &e.0[..take]);
-            done += take;
-            index += 1;
         }
         if !running != crc {
             return Err(Error::Corrupt);
@@ -633,35 +645,7 @@ impl<F: Flash> Nvs<F> {
                 if out.len() < want {
                     return Err(Error::BufferTooSmall { needed: want });
                 }
-                if e.ty() == TYPE_SZ {
-                    // the CRC covers the NUL: read through a scratch entry at a time
-                    let mut scratch = [0u8; 32];
-                    let mut running = !0xFFFF_FFFFu32;
-                    let mut done = 0usize;
-                    let mut index = at.index + 1;
-                    while done < stored {
-                        if index >= ENTRIES_PER_PAGE {
-                            return Err(Error::Corrupt);
-                        }
-                        let de = self.entry(At {
-                            page: at.page,
-                            index,
-                        })?;
-                        scratch.copy_from_slice(&de.0);
-                        let take = (stored - done).min(32);
-                        // the string's bytes without the NUL, the CRC over all
-                        let keep = take.min(want.saturating_sub(done));
-                        out[done..done + keep].copy_from_slice(&scratch[..keep]);
-                        running = crc32_update(running, &scratch[..take]);
-                        done += take;
-                        index += 1;
-                    }
-                    if !running != crc {
-                        return Err(Error::Corrupt);
-                    }
-                } else {
-                    self.read_data(at, stored, crc, &mut out[..stored])?;
-                }
+                self.read_data(at, stored, crc, &mut out[..want])?;
                 Ok(Some(want))
             }
             ty => {
@@ -1778,6 +1762,55 @@ mod tests {
         // the same namespace asked again and again, with no write between
         for _ in 0..3 {
             assert_eq!(get(&mut nvs, "other", "a").unwrap(), b"two");
+        }
+    }
+
+    /// Strings and blobs of every length around the word and entry
+    /// boundaries read back as they were written, NUL aside, and damage to
+    /// any byte of them, the NUL too, is `Corrupt`.
+    #[test]
+    fn values_of_every_length_read_whole_and_checked() {
+        for len in 1..=100usize {
+            for string in [false, true] {
+                let data: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8 | 1).collect();
+                let mut nvs = Nvs::open(RamFlash::blank(2)).unwrap();
+                nvs.put_blob("janus", "k", &data).unwrap();
+                // the chunk is entry 1, its data from entry 2; a string is
+                // made of it by giving the header the string's type
+                let mut flash = nvs.into_flash();
+                let header = 64 + 32;
+                if string {
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(&flash.0[header..header + 32]);
+                    let mut e = Entry(raw);
+                    e.0[1] = TYPE_SZ;
+                    e.0[3] = CHUNK_ANY;
+                    e.seal();
+                    flash.0[header..header + 32].copy_from_slice(&e.0);
+                }
+                let want = len - usize::from(string);
+                let mut nvs = Nvs::open(RamFlash(flash.0.clone())).unwrap();
+                // on every place in a word
+                let mut buf = [0x55u8; 132];
+                for off in 0..4 {
+                    buf.fill(0x55);
+                    let out = &mut buf[off..off + 128];
+                    assert_eq!(nvs.get("janus", "k", out), Ok(Some(want)));
+                    assert_eq!(&out[..want], &data[..want]);
+                    assert_eq!(out[want..], [0x55; 128][want..], "nothing past the value");
+                }
+                let mut out = [0x55u8; 128];
+                assert_eq!(
+                    nvs.get("janus", "k", &mut out[..want.max(1) - 1]).is_err(),
+                    want > 0
+                );
+                for at in [0, want.saturating_sub(1), len - 1] {
+                    let mut bad = RamFlash(flash.0.clone());
+                    bad.0[header + 32 + at] ^= 0x40;
+                    let mut nvs = Nvs::open(bad).unwrap();
+                    assert_eq!(nvs.get("janus", "k", &mut out), Err(Error::Corrupt));
+                }
+            }
         }
     }
 
