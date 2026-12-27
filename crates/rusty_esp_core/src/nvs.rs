@@ -469,7 +469,13 @@ impl<F: Flash> Nvs<F> {
                         }
                         index += e.span();
                     }
-                    ENTRY_ERASED => index += 1,
+                    ENTRY_ERASED => {
+                        // a rewritten value leaves a run of them: to the
+                        // next slot that is not
+                        index = Self::next_slot(&bitmap, index, |word| {
+                            !slots_in(word, ENTRY_ERASED) & 0x5555_5555
+                        });
+                    }
                     // an empty slot ends the page: entries are appended in order
                     _ => break,
                 }
@@ -919,10 +925,10 @@ impl<F: Flash> Nvs<F> {
         let bitmap = self.bitmap(victim)?;
         let mut i = 0u32;
         let mut free = 0u32;
-        while i < ENTRIES_PER_PAGE {
-            if Self::entry_state(&bitmap, i) != ENTRY_WRITTEN {
-                i += 1;
-                continue;
+        loop {
+            i = Self::next_in(&bitmap, i, ENTRY_WRITTEN);
+            if i >= ENTRIES_PER_PAGE {
+                break;
             }
             let e = self.entry(At {
                 page: victim,
@@ -998,9 +1004,7 @@ impl<F: Flash> Nvs<F> {
         let live = self.bitmap(of)?;
         let (mut index, mut from) = (0, 0);
         while index < ENTRIES_PER_PAGE && Self::entry_state(bitmap, index) == ENTRY_WRITTEN {
-            while from < ENTRIES_PER_PAGE && Self::entry_state(&live, from) != ENTRY_WRITTEN {
-                from += 1;
-            }
+            from = Self::next_in(&live, from, ENTRY_WRITTEN);
             if from >= ENTRIES_PER_PAGE {
                 return Ok(false);
             }
