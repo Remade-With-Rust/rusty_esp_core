@@ -415,6 +415,19 @@ impl<F: Flash> Nvs<F> {
         0
     }
 
+    /// The slots of a page marked erased.
+    fn erased(bitmap: &[u8; 32]) -> u32 {
+        // the two slots a page's last word has over are not entries
+        bitmap
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(i, w)| {
+                let slots = slots_in(u32::from_le_bytes([w[0], w[1], w[2], w[3]]), ENTRY_ERASED);
+                (if i == 7 { slots & 0x0FFF_FFFF } else { slots }).count_ones()
+            })
+            .sum()
+    }
+
     fn entry(&mut self, at: At) -> Result<Entry> {
         let mut e = [0u8; 32];
         self.flash.read(
@@ -894,9 +907,7 @@ impl<F: Flash> Nvs<F> {
                 continue;
             }
             let bitmap = self.bitmap(page)?;
-            let erased = (0..ENTRIES_PER_PAGE)
-                .filter(|&i| Self::entry_state(&bitmap, i) == ENTRY_ERASED)
-                .count() as u32;
+            let erased = Self::erased(&bitmap);
             if erased > 0 && victim.is_none_or(|(_, most)| erased > most) {
                 victim = Some((page, erased));
             }
@@ -1039,7 +1050,7 @@ impl<F: Flash> Nvs<F> {
                     continue;
                 }
                 let bitmap = self.bitmap(page)?;
-                if (0..ENTRIES_PER_PAGE).any(|i| Self::entry_state(&bitmap, i) == ENTRY_ERASED) {
+                if Self::next_in(&bitmap, 0, ENTRY_ERASED) < ENTRIES_PER_PAGE {
                     stale = true;
                     break;
                 }
@@ -2253,6 +2264,10 @@ mod tests {
                         .find(is)
                         .unwrap_or(ENTRIES_PER_PAGE);
                     assert_eq!(Nvs::<RamFlash>::next_in(&bitmap, from, state), want);
+                }
+                if state == ENTRY_ERASED {
+                    let want = (0..ENTRIES_PER_PAGE).filter(is).count() as u32;
+                    assert_eq!(Nvs::<RamFlash>::erased(&bitmap), want);
                 }
             }
         }
