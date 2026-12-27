@@ -329,12 +329,10 @@ impl<'a> Manifest<'a> {
     pub fn validate(&self) -> Result<()> {
         check_field(self.model)?;
         check_field(self.firmware)?;
-        for (i, d) in self.declared.iter().enumerate() {
+        let mut seen = CapabilitySet::default();
+        for d in self.declared {
             d.validate()?;
-            if self.declared[..i]
-                .iter()
-                .any(|e| e.capability == d.capability)
-            {
+            if !seen.insert(d.capability) {
                 return Err(Error::InvalidFormat);
             }
         }
@@ -391,6 +389,23 @@ impl<'a> Manifest<'a> {
                 + d.backing.len();
         }
         n
+    }
+}
+
+/// The capabilities met so far, a bit each: one device, one truth per
+/// capability.
+#[derive(Default)]
+struct CapabilitySet(u32);
+
+const _: () = assert!(Capability::ALL.len() <= u32::BITS as usize);
+
+impl CapabilitySet {
+    /// Add `capability`; false when it was there already.
+    fn insert(&mut self, capability: Capability) -> bool {
+        let bit = 1 << capability as u32;
+        let new = self.0 & bit == 0;
+        self.0 |= bit;
+        new
     }
 }
 
@@ -527,6 +542,7 @@ impl ParsedManifest {
         check_field(firmware)?;
         let chip = Chip::parse(chip_tag).ok_or(Error::Unsupported)?;
         let mut declared = alloc::vec::Vec::new();
+        let mut seen = CapabilitySet::default();
         for line in lines {
             let rest = line.strip_prefix("cap=").ok_or(Error::InvalidFormat)?;
             let mut parts = rest.splitn(3, ':');
@@ -542,10 +558,7 @@ impl ParsedManifest {
                 backing: backing.to_string(),
             };
             d.validate()?;
-            if declared
-                .iter()
-                .any(|e: &ParsedDeclared| e.capability == capability)
-            {
+            if !seen.insert(capability) {
                 return Err(Error::InvalidFormat);
             }
             declared.push(d);
@@ -570,12 +583,10 @@ impl ParsedManifest {
     pub fn validate(&self) -> Result<()> {
         check_field(&self.model)?;
         check_field(&self.firmware)?;
-        for (i, d) in self.declared.iter().enumerate() {
+        let mut seen = CapabilitySet::default();
+        for d in &self.declared {
             d.validate()?;
-            if self.declared[..i]
-                .iter()
-                .any(|e| e.capability == d.capability)
-            {
+            if !seen.insert(d.capability) {
                 return Err(Error::InvalidFormat);
             }
         }
