@@ -544,7 +544,7 @@ the laptop did not join it.
 
 E3's C16 refused its owner's adoption with `CODE_STORE`: the bench XIAO's 3-page identity partition had both usable pages full — X9's four adoptions and the setup sessions had left 209 erased entries and 10 free, and `nvs` did no garbage collection. `put` now compacts when the pages are full: the full page with the most erased entries has its live entries copied, header and span together, into the reserve page, which becomes the active page with the next sequence number; the old page is erased and is the new reserve. Until that erase every value is in flash twice, identical. Two tests: 60 rewrites of a 322-byte record on a 3-page partition with the device key read back every round, and a truly full partition still refusing with its values intact. The run after it adopted at roster 7.
 
-## NVS and the manifest: fewer instructions, five power-loss bugs (2026-12-27)
+## NVS and the manifest: fewer instructions, nine NVS bugs (2026-12-27, 12-30)
 
 Host only: no board ran this. One bench source, two exact counters: an RV32IMAC
 simulator (the C6's instruction set) and callgrind on x86-64. Verdicts are RV32
@@ -555,15 +555,25 @@ ROM routine with the cache held off. Each commit carries its own counts.
 
 | instrument | before | after | s | z | 3 | flash calls |
 |---|---:|---:|---:|---:|---:|---:|
-| boot: 5 opens, 11 keys read | 88,202 | 73,107 | -17.1 % | -44.8 % | -12.1 % | 165 -> 155 |
-| 40 adoptions on 3 pages, 4 compactions | 2,559,581 | 1,201,567 | -53.1 % | -59.7 % | -43.7 % | 5,957 -> 2,151 |
-| 70 mixed operations, 1 B to 12 KB, 8 pages | 3,959,449 | 1,993,158 | -49.7 % | -58.2 % | -40.3 % | 13,049 -> 2,942 |
-| `scrub`: 1 with work, 10 without | 116,452 | 212,407 | **+82.4 %** | +62.2 % | +138.8 % | 402 -> 298 |
+| boot: 5 opens, 11 keys read | 88,202 | 68,300 | -22.6 % | -48.0 % | -11.9 % | 165 -> 155 |
+| 40 adoptions on 3 pages, 4 compactions | 2,559,581 | 1,118,248 | -56.3 % | -61.9 % | -45.7 % | 5,961 -> 2,170 |
+| 70 mixed operations, 1 B to 12 KB, 8 pages | 3,959,449 | 1,793,654 | -54.7 % | -61.4 % | -44.4 % | 13,058 -> 3,272 |
+| `scrub`: 1 with work, 10 without | 116,452 | 143,683 | **+23.4 %** | +17.1 % | +62.2 % | 403 -> 299 |
 | manifest out, 3 devices | 36,279 | 30,215 | -16.7 % | -18.6 % | -6.5 % | |
 | manifest in, 5 with 2 refused | 99,568 | 80,844 | -18.8 % | -25.5 % | -15.5 % | |
 
+A second bench, written by a reviewer on other keys and sizes, over the same code:
+
+| instrument | before | after | s | z | 3 | flash calls |
+|---|---:|---:|---:|---:|---:|---:|
+| 3 boots | 428,176 | 194,836 | -54.5 % | -53.1 % | -44.4 % | 657 -> 642 |
+| a provisioned device read | 170,339 | 76,607 | -55.0 % | -60.4 % | -49.2 % | 53 -> 57 |
+| 60 writes, an open for each | 4,494,812 | 2,089,549 | -53.5 % | -51.1 % | -42.8 % | 6,810 -> 5,177 |
+| 60 writes, one handle | 2,126,963 | 730,619 | -65.6 % | -61.8 % | -58.7 % | 3,649 -> 2,361 |
+| 5 scrubs | 93,470 | 98,798 | **+5.7 %** | +4.7 % | +21.9 % | 495 -> 385 |
+
 `scrub` costs more because it now looks at the active page's free slots (bug 2);
-with the bugs fixed and nothing else it was 288,826.
+with bugs 1 to 5 fixed and nothing else it was 288,826.
 
 **Where the work was**
 
@@ -574,15 +584,18 @@ with the bugs fixed and nothing else it was 288,826.
 | page state read back from flash | bitmap word, active page, page choice, index | -0.7, -6.9, -0.5, -0.9 % |
 | facts found, then found again | checked headers and the namespace, a value's chunks | -12.7, -3.5 % |
 | an entry copied and searched to be judged | CRC in place, key compare, one buffer per scan | -2.6, -2.6, -1.5 % |
+| words put together from bytes | blank check, an entry's CRC, a value's CRC | -2.1, -2.8, -2.7 % (`scrub` -32.6, 0, 0) |
 | manifest: pairs and searches | duplicates by bit set, tag by a key | (out) -2.7, -13.3 % |
 | manifest: bytes and lines | crate name by bit set, plain split | (in) +0.05, -9.5 % |
 
 What pays for it: an open that only reads spends about 130 instructions more on
-the page sets (+0.8 % of boot, inside the -17.1 %). The crate-name set is flat
+the page sets (+0.8 % of boot), and bug 9's fix another 700 (+1.0 %). The crate-name set is flat
 on "in" at `s`, -1.3 % on "out", and -5.4 % on "in" at `z`. The CRC in place is
-1 to 2 % dearer on x86, where no NVS ships.
+1 to 2 % dearer on x86, where no NVS ships, and a value's CRC 0.5 to 1 %.
 
-**Bugs**, each test seen to fail without its fix:
+**Bugs**, fixed. Each has a test that fails without its fix; of the three tests
+that came with bug 2, `a_scrub_after_a_power_loss_keeps_the_partition_readable`
+passes without it and guards only:
 
 1. A value whose own rewrite compacted its page stayed as it was: the put said
    Ok and the next get gave the old value.
@@ -594,18 +607,39 @@ on "in" at `s`, -1.3 % on "out", and -5.4 % on "in" at `z`. The CRC in place is
    removed value come back.
 5. A compaction cut short left a second copy of its values and no free page:
    removed values came back, or every later put was refused.
+6. A page marked full with empty slots on it (`scrub` and a failed write do that)
+   was never compacted for them: a small partition refused writes it had room for.
+7. On a partition with a damaged entry, a handle that had compacted answered where
+   a fresh one says `Corrupt`. Brought in by keeping the namespace.
+8. After the 32-bit sequence numbers wrapped, erasing the newest page left its
+   number in memory, and the next page got another than an open would give it.
+9. A handle used on after a failed flash call trusted what it kept in memory: a
+   value could be lost, a write refused, a `scrub` fail. Brought in by keeping the
+   page sets and headers.
+10. `ClockMapping::error_at` wrapped for a large age (debug builds: panicked). It
+   saturates.
+11. The tests did not compile with `--no-default-features --features alloc`.
 
-Found by cutting the power at every write in the tests, not on a board.
+1 to 5 were found by cutting the power at every write in the tests, 6 to 9 by
+random runs against the code with only bugs 1 to 5 fixed: cuts at any flash call,
+flash that fails and works again, damaged images, sequence wrap. None of it on a
+board. Of 6 to 9, 7 and 9 were this campaign's own.
 
 **Refuted**
 
 - Manifest lines from a table by capability: -2.3 % out at `s`, but +14.3 % out
   and +6.0 % in at `z`, which firmwares ship. Not kept.
 - The CRC loop split by alignment: 0 instructions at `s`, `z` and `3` on RV32.
+  What works is to take each word by number from the aligned buffer (last vein).
+- The blank check by two `u128` in a slice chunk: `scrub` -1.1 %, still a load per
+  byte.
+- An entry's CRC through the checked `u32_at`: moved out of line, boot +5.2 %.
+- A value's CRC by `try_from` of a range: same at `s`, but at `z` the shared range
+  index went out of line for the blank check too, `scrub` +84.5 %.
 - Page header, bitmap and mark buffers forced to a word boundary: 0.0 % at `s`,
   boot +0.9 % and `scrub` +1.9 % at `z`.
 
-Gate: `cargo test --workspace`, clippy with `-D warnings`, fmt, and the four
-`no_std` checks CI runs. The `xiao-s3-kairos-tasks` firmware was not built here.
-`cargo test -p rusty_esp_core --no-default-features --features alloc` does not
-compile, before or after this: the tests need `std`, and CI does not run it.
+Gate: `cargo test --workspace`, the core's tests with `--no-default-features
+--features alloc`, clippy with `-D warnings`, fmt, and the four `no_std` checks CI
+runs. Not run here: `cargo deny`, an Xtensa build, the `xiao-s3-kairos-tasks`
+firmware.
