@@ -450,14 +450,14 @@ impl<F: Flash> Nvs<F> {
         0
     }
 
-    /// The slots of a page marked erased.
-    fn erased(bitmap: &[u8; 32]) -> u32 {
+    /// The slots of a page in `state`.
+    fn count_in(bitmap: &[u8; 32], state: u8) -> u32 {
         // the two slots a page's last word has over are not entries
         bitmap
             .chunks_exact(4)
             .enumerate()
             .map(|(i, w)| {
-                let slots = slots_in(u32::from_le_bytes([w[0], w[1], w[2], w[3]]), ENTRY_ERASED);
+                let slots = slots_in(u32::from_le_bytes([w[0], w[1], w[2], w[3]]), state);
                 (if i == 7 { slots & 0x0FFF_FFFF } else { slots }).count_ones()
             })
             .sum()
@@ -890,14 +890,15 @@ impl<F: Flash> Nvs<F> {
     /// blank, write its header with the next sequence number. The last free
     /// page is the reserve NVS keeps: rather than take it, a full page with
     /// erased entries is compacted into it ([`Self::compact`]), and the
-    /// compacted page comes back as the active one.
-    fn activate_page(&mut self) -> Result<u32> {
+    /// compacted page comes back as the active one. `entries` is what the
+    /// caller wants room for.
+    fn activate_page(&mut self, entries: u32) -> Result<u32> {
         let mut free = self.free_pages();
         let Some(page) = free.next() else {
             return Err(Error::BufferTooSmall { needed: 0 });
         };
         if free.next().is_none() {
-            return self.compact(page);
+            return self.compact(page, entries);
         }
         self.start_page(page)?;
         Ok(page)
@@ -985,16 +986,25 @@ impl<F: Flash> Nvs<F> {
     /// is erased and is the new reserve. Until that erase every value is in
     /// flash twice, identical. `Err(BufferTooSmall)` when no full page has
     /// anything to reclaim: the partition is truly full.
-    fn compact(&mut self, target: u32) -> Result<u32> {
-        let mut victim: Option<(u32, u32)> = None;
+    ///
+    /// A page that would come back with `entries` free slots goes before one
+    /// that would not, and counts even with nothing erased on it: a scrub, or
+    /// a write that failed, marks the active page full with its slots unused,
+    /// and nothing else would give them back. With `entries` 0 only erased
+    /// entries count.
+    fn compact(&mut self, target: u32, entries: u32) -> Result<u32> {
+        let mut victim: Option<(u32, (bool, u32))> = None;
         for page in 0..self.pages {
             if self.full & (1 << page) == 0 {
                 continue;
             }
             let bitmap = self.bitmap(page)?;
-            let erased = Self::erased(&bitmap);
-            if erased > 0 && victim.is_none_or(|(_, most)| erased > most) {
-                victim = Some((page, erased));
+            let erased = Self::count_in(&bitmap, ENTRY_ERASED);
+            let written = Self::count_in(&bitmap, ENTRY_WRITTEN);
+            let roomy = entries > 0 && ENTRIES_PER_PAGE - written >= entries;
+            let gain = (roomy, erased);
+            if gain > (false, 0) && victim.is_none_or(|(_, most)| gain > most) {
+                victim = Some((page, gain));
             }
         }
         let Some((victim, _)) = victim else {
@@ -1146,7 +1156,7 @@ impl<F: Flash> Nvs<F> {
             let Some(page) = self.free_pages().next() else {
                 return Err(Error::BufferTooSmall { needed: 0 });
             };
-            if let Err(e) = self.compact(page) {
+            if let Err(e) = self.compact(page, 0) {
                 self.blank_tail = 0;
                 self.settled = false;
                 return Err(e);
@@ -1174,7 +1184,7 @@ impl<F: Flash> Nvs<F> {
             self.mark_full(page)?;
         }
         for _ in 0..2 {
-            let page = self.activate_page()?;
+            let page = self.activate_page(entries)?;
             let free = self.next_free(page)?;
             if ENTRIES_PER_PAGE - free >= entries {
                 return Ok((page, free));
@@ -2305,6 +2315,43 @@ mod tests {
         }
     }
 
+    /// A page marked full with its slots unused gives them back: a scrub
+    /// leaves one when the stale entries are on another page, and what the
+    /// partition holds after it is what a fresh one would.
+    #[test]
+    fn a_page_marked_full_with_room_on_it_is_used_again() {
+        // values of 200 bytes until one is refused, with nothing erased
+        let fill = |nvs: &mut Nvs<RamFlash>| {
+            let mut n = 0u8;
+            while nvs.put_blob("janus", &format!("k{n}"), &[n; 200]).is_ok() {
+                n += 1;
+            }
+            for k in 0..n {
+                assert_eq!(get(nvs, "janus", &format!("k{k}")).unwrap(), [k; 200]);
+            }
+            n
+        };
+        let mut fresh = Nvs::open(RamFlash::blank(3)).unwrap();
+        fresh.put_blob("janus", "cold", &[0xC0; 200]).unwrap();
+        fresh.put_blob("janus", "hot", &[0; 322]).unwrap();
+        let most = fill(&mut fresh);
+        let mut idle = 0;
+        for rounds in 1..60 {
+            let mut nvs = Nvs::open(RamFlash::from_image(&used(3, rounds))).unwrap();
+            nvs.scrub().unwrap();
+            for i in 0..nvs.ordered {
+                let page = nvs.order[i];
+                let bitmap = nvs.bitmap(page).unwrap();
+                let empty = Nvs::<RamFlash>::count_in(&bitmap, ENTRY_EMPTY);
+                idle += u32::from(nvs.full & (1 << page) != 0 && empty > 20);
+            }
+            // a value split over two pages may cost one more header
+            assert!(fill(&mut nvs) + 1 >= most, "after {rounds} rewrites");
+            assert_eq!(get(&mut nvs, "janus", "cold").unwrap(), [0xC0; 200]);
+        }
+        assert!(idle > 0, "no scrub left such a page");
+    }
+
     /// Values a firmware without that look wrote behind such a copy stay:
     /// the page then has something of its own, erased or live.
     #[test]
@@ -2382,10 +2429,8 @@ mod tests {
                         .unwrap_or(ENTRIES_PER_PAGE);
                     assert_eq!(Nvs::<RamFlash>::next_in(&bitmap, from, state), want);
                 }
-                if state == ENTRY_ERASED {
-                    let want = (0..ENTRIES_PER_PAGE).filter(is).count() as u32;
-                    assert_eq!(Nvs::<RamFlash>::erased(&bitmap), want);
-                }
+                let want = (0..ENTRIES_PER_PAGE).filter(is).count() as u32;
+                assert_eq!(Nvs::<RamFlash>::count_in(&bitmap, state), want);
             }
         }
     }
