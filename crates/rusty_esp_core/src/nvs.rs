@@ -297,6 +297,10 @@ pub struct Nvs<F: Flash> {
     /// Whether the partition has been looked over for a compaction that
     /// lost its power, which the first write or removal does.
     settled: bool,
+    /// A write or an erase failed since the pages were indexed: what is
+    /// remembered of them may not be so. They are indexed again before
+    /// anything else is done.
+    unsure: bool,
 }
 
 impl<F: Flash> core::fmt::Debug for Nvs<F> {
@@ -334,6 +338,7 @@ impl<F: Flash> Nvs<F> {
             compactions: 0,
             blank_tail: 0,
             settled: false,
+            unsure: false,
         };
         nvs.index_pages()?;
         Ok(nvs)
@@ -402,6 +407,34 @@ impl<F: Flash> Nvs<F> {
         if let Some(headers) = self.verified.get_mut(page as usize) {
             *headers = [0; 2];
         }
+    }
+
+    /// An operation that writes has failed, and may have left the flash in
+    /// between: nothing remembered of it holds any more.
+    #[cold]
+    #[inline(never)]
+    fn failed(&mut self) {
+        self.unsure = true;
+        self.settled = false;
+        self.blank_tail = 0;
+        self.ns_cache = None;
+        self.verified = [[0; 2]; VERIFIED_PAGES];
+    }
+
+    /// Index the pages again after a failure, as an open would.
+    fn be_sure(&mut self) -> Result<()> {
+        if self.unsure {
+            return self.index_again();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn index_again(&mut self) -> Result<()> {
+        self.index_pages()?;
+        self.unsure = false;
+        Ok(())
     }
 
     fn bitmap(&mut self, page: u32) -> Result<[u8; 32]> {
@@ -654,6 +687,7 @@ impl<F: Flash> Nvs<F> {
     pub fn get(&mut self, ns: &str, key: &str, out: &mut [u8]) -> Result<Option<usize>> {
         check_namespace(ns)?;
         check_key(key)?;
+        self.be_sure()?;
         let Some(ns) = self.namespace_index(ns.as_bytes())? else {
             return Ok(None);
         };
@@ -1066,6 +1100,7 @@ impl<F: Flash> Nvs<F> {
         if self.settled {
             return Ok(());
         }
+        self.be_sure()?;
         if self.ordered >= 2 {
             let newest = self.order[self.ordered - 1];
             let bitmap = self.bitmap(newest)?;
@@ -1135,6 +1170,14 @@ impl<F: Flash> Nvs<F> {
     /// out. Returns the pages scrubbed. Every live value survives it, as
     /// [`Self::compact`] guarantees for one page.
     pub fn scrub(&mut self) -> Result<u32> {
+        let done = self.scrub_in();
+        if done.is_err() {
+            self.failed();
+        }
+        done
+    }
+
+    fn scrub_in(&mut self) -> Result<u32> {
         let mut scrubbed = 0;
         self.settle()?;
         // what a cut-off write left behind the last entry is stale too, and
@@ -1165,11 +1208,7 @@ impl<F: Flash> Nvs<F> {
             let Some(page) = self.free_pages().next() else {
                 return Err(Error::BufferTooSmall { needed: 0 });
             };
-            if let Err(e) = self.compact(page, 0) {
-                self.blank_tail = 0;
-                self.settled = false;
-                return Err(e);
-            }
+            self.compact(page, 0)?;
             scrubbed += 1;
         }
     }
@@ -1266,14 +1305,19 @@ impl<F: Flash> Nvs<F> {
     pub fn remove(&mut self, ns: &str, key: &str) -> Result<bool> {
         check_namespace(ns)?;
         check_key(key)?;
+        self.be_sure()?;
         let Some(ns) = self.namespace_index(ns.as_bytes())? else {
             return Ok(false);
         };
-        self.settle()?;
-        self.remove_in(ns, key.as_bytes())
+        let done = self.remove_in(ns, key.as_bytes());
+        if done.is_err() {
+            self.failed();
+        }
+        done
     }
 
     fn remove_in(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
+        self.settle()?;
         let mut noted: Noted = [None; NOTED];
         let Some((at, e)) = self.only_value(ns, key, &mut noted)? else {
             return Ok(false);
@@ -1315,9 +1359,7 @@ impl<F: Flash> Nvs<F> {
         }
         let done = self.put_blob_in(ns.as_bytes(), key.as_bytes(), value);
         if done.is_err() {
-            // whatever the failure left is looked for before the next append
-            self.blank_tail = 0;
-            self.settled = false;
+            self.failed();
         }
         done
     }
@@ -1337,7 +1379,13 @@ impl<F: Flash> Nvs<F> {
         match self.write_blob(ns, key, value, start, &mut written) {
             Ok(()) => {}
             Err(e) => {
-                // the chunks this write put down go; the old value stays
+                // the chunks this write put down go; the old value stays.
+                // Half a compaction goes first, or its copies of them stay;
+                // on a flash that refuses that, it is left for the next write
+                self.failed();
+                if self.settle().is_err() {
+                    return Err(e);
+                }
                 for c in 0..written {
                     if let Some((cat, ce)) = self.find_chunk(ns, key, start.wrapping_add(c))? {
                         self.erase_span(cat, &ce)?;
@@ -2322,6 +2370,108 @@ mod tests {
                 |cut, left| after(cut, left, "scrub, cut"),
             );
         }
+    }
+
+    /// One flash call that fails, whole or halfway, at every place in a
+    /// write, a removal and a scrub, and the same handle used on: it reads
+    /// what an open reads, and keeps taking writes.
+    #[test]
+    fn a_handle_that_saw_a_failure_goes_on_as_a_fresh_one() {
+        /// Fails call `left` once; half of what it was to do is done.
+        struct Once {
+            ram: RamFlash,
+            left: Option<usize>,
+            half: bool,
+        }
+        impl Once {
+            fn fails(&mut self) -> bool {
+                let now = self.left == Some(0);
+                self.left = self.left.and_then(|n| n.checked_sub(1));
+                now
+            }
+        }
+        impl Flash for Once {
+            fn len(&self) -> u32 {
+                self.ram.len()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<()> {
+                self.ram.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
+                if !self.fails() {
+                    return self.ram.write(offset, data);
+                }
+                // a page header goes down whole or not at all
+                if self.half && offset % PAGE_SIZE != 0 {
+                    self.ram.write(offset, &data[..data.len() / 8 * 4])?;
+                }
+                Err(Error::Hardware)
+            }
+            fn erase_page(&mut self, offset: u32) -> Result<()> {
+                if !self.fails() {
+                    return self.ram.erase_page(offset);
+                }
+                if self.half {
+                    let o = offset as usize;
+                    self.ram.0[o..o + 2048].fill(0xFF);
+                }
+                Err(Error::Hardware)
+            }
+        }
+        let mut failures = 0;
+        for (rounds, half, op) in (0..40).flat_map(|r| {
+            [(r, false), (r, true)]
+                .into_iter()
+                .flat_map(|(r, h)| (0..3).map(move |o| (r, h, o)))
+        }) {
+            let image = used(3, rounds);
+            for left in 0.. {
+                let what = format!("{rounds} rewrites, op {op}, half {half}, call {left}");
+                let ram = RamFlash::from_image(&image);
+                let mut nvs = Nvs::open(Once {
+                    ram,
+                    left: Some(left),
+                    half,
+                })
+                .unwrap();
+                let done = match op {
+                    0 => nvs.put_blob("janus", "hot", &[0xEE; 322]),
+                    1 => nvs.remove("janus", "hot").map(|_| ()),
+                    _ => nvs.scrub().map(|_| ()),
+                };
+                if done.is_ok() {
+                    break;
+                }
+                failures += 1;
+                let mut fresh = Nvs::open(RamFlash::from_image(&nvs.flash.ram.0)).unwrap();
+                let mut out = [[0u8; 400]; 2];
+                for key in ["hot", "cold"] {
+                    let kept = nvs.get("janus", key, &mut out[0]);
+                    assert_eq!(kept, fresh.get("janus", key, &mut out[1]), "{what}: {key}");
+                    assert_eq!(out[0], out[1], "{what}: {key}");
+                }
+                assert_eq!(out[0][..200], [0xC0; 200], "{what}");
+                for v in 0..30u8 {
+                    nvs.put_blob("janus", "hot", &[v; 322])
+                        .unwrap_or_else(|e| panic!("{what}, write {v}: {e:?}"));
+                    let n = nvs.get("janus", "hot", &mut out[0]);
+                    assert_eq!(
+                        (n, &out[0][..322]),
+                        (Ok(Some(322)), &[v; 322][..]),
+                        "{what}"
+                    );
+                }
+                nvs.scrub()
+                    .unwrap_or_else(|e| panic!("{what}, scrub: {e:?}"));
+                let n = nvs.get("janus", "cold", &mut out[0]);
+                assert_eq!(
+                    (n, &out[0][..200]),
+                    (Ok(Some(200)), &[0xC0; 200][..]),
+                    "{what}"
+                );
+            }
+        }
+        assert!(failures > 1000, "{failures}");
     }
 
     /// A page marked full with its slots unused gives them back: a scrub
