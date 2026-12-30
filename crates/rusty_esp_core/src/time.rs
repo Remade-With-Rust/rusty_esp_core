@@ -135,9 +135,13 @@ impl WallOffset {
     pub fn error_at(&self, device: Micros, ppm: u32) -> Option<u64> {
         let base = self.error_us?;
         let age = device.since(self.measured_at);
-        Some(base.saturating_add(
-            age / 1_000_000 * u64::from(ppm) + (age % 1_000_000) * u64::from(ppm) / 1_000_000,
-        ))
+        let ppm = u64::from(ppm);
+        // whole seconds first: only a `ppm` above a million can overflow it
+        let seconds = (age / 1_000_000).saturating_mul(ppm);
+        Some(
+            base.saturating_add(seconds)
+                .saturating_add((age % 1_000_000) * ppm / 1_000_000),
+        )
     }
 
     /// Whichever of two mappings carries the smaller error; a known one
@@ -194,6 +198,17 @@ mod tests {
         assert_eq!(w.better(tight).error_us(), Some(1));
         assert_eq!(WallOffset::UNKNOWN.better(w), w);
         assert_eq!(w.better(WallOffset::UNKNOWN), w);
+    }
+
+    #[test]
+    fn a_drift_past_the_clock_saturates_instead_of_wrapping() {
+        let w = WallOffset::from_exchange(0, Micros(0), 40).unwrap();
+        assert_eq!(w.error_at(Micros(u64::MAX), u32::MAX), Some(u64::MAX));
+        assert_eq!(w.error_at(Micros(u64::MAX), 1_000_001), Some(u64::MAX));
+        // a million parts per million is the age itself
+        let age = u64::MAX - 20;
+        assert_eq!(w.error_at(Micros(age), 1_000_000), Some(u64::MAX));
+        assert_eq!(w.error_at(Micros(age - 1), 1_000_000), Some(u64::MAX - 1));
     }
 
     #[test]
