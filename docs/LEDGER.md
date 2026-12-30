@@ -623,14 +623,14 @@ passes without it and guards only:
 1 to 5 were found by cutting the power at every write in the tests, 6 to 9 by
 random runs against the code with only bugs 1 to 5 fixed: cuts at any flash call,
 flash that fails and works again, damaged images, sequence wrap. None of it on a
-board. Of 6 to 9, 7 and 9 were this campaign's own.
+board. 7 to 9 were this campaign's own.
 
 **Refuted**
 
 - Manifest lines from a table by capability: -2.3 % out at `s`, but +14.3 % out
   and +6.0 % in at `z`, which firmwares ship. Not kept.
 - The CRC loop split by alignment: 0 instructions at `s`, `z` and `3` on RV32.
-  What works is to take each word by number from the aligned buffer (last vein).
+  What works is to take each word by number from the aligned buffer (above).
 - The blank check by two `u128` in a slice chunk: `scrub` -1.1 %, still a load per
   byte.
 - An entry's CRC through the checked `u32_at`: moved out of line, boot +5.2 %.
