@@ -972,14 +972,20 @@ impl<F: Flash> Nvs<F> {
     }
 
     /// Take `page`, erased, out of the index.
-    fn unindex(&mut self, page: u32) {
+    fn unindex(&mut self, page: u32) -> Result<()> {
         let pages = &mut self.order[..self.ordered];
+        if pages.last() == Some(&page) {
+            // the highest number goes with it, which a compaction does only
+            // once the numbers have wrapped
+            return self.index_pages();
+        }
         if let Some(i) = pages.iter().position(|&p| p == page) {
             pages.copy_within(i + 1.., i);
             self.ordered -= 1;
         }
         self.active &= !(1 << page);
         self.full &= !(1 << page);
+        Ok(())
     }
 
     /// Reclaim the erased entries of one full page, into the reserve page
@@ -1046,7 +1052,7 @@ impl<F: Flash> Nvs<F> {
         self.blank_tail |= 1 << victim;
         self.compactions = self.compactions.wrapping_add(1);
         self.forget(victim);
-        self.unindex(victim);
+        self.unindex(victim)?;
         Ok(target)
     }
 
@@ -2379,6 +2385,38 @@ mod tests {
         let mut fresh = Nvs::open(nvs.into_flash()).unwrap();
         assert_eq!(kept, fresh.get("janus", "late", &mut out));
         assert_eq!(kept, Err(Error::Corrupt));
+    }
+
+    /// The index kept across writes, compactions and scrubs is the one an
+    /// open would read, before and after the sequence numbers wrap.
+    #[test]
+    fn the_index_kept_is_the_index_read() {
+        for first in [0, u32::MAX - 6, u32::MAX - 1, u32::MAX] {
+            let mut image = std::vec![0xFFu8; 4 * PAGE_SIZE as usize];
+            image[..4].copy_from_slice(&STATE_ACTIVE.to_le_bytes());
+            image[4..8].copy_from_slice(&first.to_le_bytes());
+            image[8] = VERSION2;
+            let crc = crc32(&image[4..28]);
+            image[28..32].copy_from_slice(&crc.to_le_bytes());
+            let mut nvs = Nvs::open(RamFlash(image)).unwrap();
+            for i in 0..300usize {
+                nvs.put_blob(
+                    "janus",
+                    ["a", "b", "c"][i % 3],
+                    &[i as u8; 700][..i % 700 + 1],
+                )
+                .unwrap();
+                if i % 50 == 49 {
+                    nvs.scrub().unwrap();
+                }
+                let fresh = Nvs::open(RamFlash::from_image(&nvs.flash.0)).unwrap();
+                let of = |n: &Nvs<RamFlash>| {
+                    let order = n.order[..n.ordered].to_vec();
+                    (order, n.active, n.full, n.max_seq)
+                };
+                assert_eq!(of(&nvs), of(&fresh), "from {first}, write {i}");
+            }
+        }
     }
 
     /// Values a firmware without that look wrote behind such a copy stay:
