@@ -276,9 +276,10 @@ pub struct Nvs<F: Flash> {
     /// The highest sequence number among them, once there is one.
     max_seq: Option<u32>,
     /// The last namespace resolved: its name, the name's length, its index.
-    /// Good for as long as the partition is open: a namespace is never
-    /// removed or renumbered, and a compaction copies its entry as it is
-    /// (W2 of the optimization campaign).
+    /// Good until a page is erased: a namespace is never removed or
+    /// renumbered, but its entry moves with a compaction, and may then lie
+    /// behind a damaged one that the lookup has to report (W2 of the
+    /// optimization campaign).
     ns_cache: Option<([u8; 16], u8, u8)>,
     /// Entry headers whose CRC has been checked, one bit each, for the
     /// first [`VERIFIED_PAGES`] pages (W17). Entries are only ever written
@@ -394,8 +395,10 @@ impl<F: Flash> Nvs<F> {
         Ok(())
     }
 
-    /// `page` was erased: its headers are to be checked again.
+    /// `page` was erased: its headers are to be checked again, and the
+    /// namespace looked up again.
     fn forget(&mut self, page: u32) {
+        self.ns_cache = None;
         if let Some(headers) = self.verified.get_mut(page as usize) {
             *headers = [0; 2];
         }
@@ -2350,6 +2353,32 @@ mod tests {
             assert_eq!(get(&mut nvs, "janus", "cold").unwrap(), [0xC0; 200]);
         }
         assert!(idle > 0, "no scrub left such a page");
+    }
+
+    /// A handle that has compacted says what a fresh one says about a
+    /// partition with a damaged entry on it: the namespace moved behind the
+    /// damage, and its place is not remembered.
+    #[test]
+    fn a_damaged_entry_is_reported_after_a_compaction_as_after_an_open() {
+        let mut nvs = Nvs::open(RamFlash::blank(3)).unwrap();
+        while nvs.ordered < 2 {
+            nvs.put_blob("janus", "hot", &[7; 322]).unwrap();
+        }
+        nvs.put_blob("janus", "late", &[1; 40]).unwrap();
+        nvs.put_blob("janus", "last", &[2; 40]).unwrap();
+        let (at, _) = nvs.find_not_chunk(1, b"last").unwrap().unwrap();
+        assert_eq!(at.page, nvs.order[1]);
+        let mut image = nvs.into_flash().0;
+        image[(at.page * PAGE_SIZE + ENTRIES_OFFSET + at.index * ENTRY_SIZE) as usize + 9] ^= 1;
+
+        let mut nvs = Nvs::open(RamFlash(image)).unwrap();
+        let mut out = [0u8; 40];
+        assert_eq!(nvs.get("janus", "late", &mut out), Ok(Some(40)));
+        assert_eq!(nvs.scrub(), Ok(1));
+        let kept = nvs.get("janus", "late", &mut out);
+        let mut fresh = Nvs::open(nvs.into_flash()).unwrap();
+        assert_eq!(kept, fresh.get("janus", "late", &mut out));
+        assert_eq!(kept, Err(Error::Corrupt));
     }
 
     /// Values a firmware without that look wrote behind such a copy stay:
