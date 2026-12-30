@@ -142,16 +142,22 @@ fn crc32_word(crc: u32, word: u32) -> u32 {
         ^ CRC_TABLES[0][(x >> 24) as usize]
 }
 
+/// Fold a byte into a running CRC.
+#[inline(always)]
+fn crc32_byte(crc: u32, b: u8) -> u32 {
+    (crc >> 8) ^ CRC_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize]
+}
+
 /// Fold `data` into a running (uninverted) CRC. `data` may start anywhere, so
-/// its words are put together from bytes; [`Entry::crc`]
-/// loads them whole.
+/// its words are put together from bytes; [`Entry::crc`] and [`Run::crc`]
+/// load them whole.
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     let mut words = data.chunks_exact(4);
     for w in &mut words {
         crc = crc32_word(crc, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
     }
     for &b in words.remainder() {
-        crc = CRC_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        crc = crc32_byte(crc, b);
     }
     crc
 }
@@ -251,6 +257,18 @@ impl Entry {
 struct Run([u8; 8 * ENTRY_SIZE as usize]);
 
 impl Run {
+    /// Fold the first `len` bytes into a running CRC.
+    fn crc(&self, mut crc: u32, len: usize) -> u32 {
+        let len = len.min(self.0.len());
+        for word in 0..len / 4 {
+            // the mask changes nothing: it shows each index to be in range
+            let b = |i: usize| self.0[((word * 4) & 0xFC) | i];
+            crc = crc32_word(crc, u32::from_le_bytes([b(0), b(1), b(2), b(3)]));
+        }
+        let rest = self.0.iter().take(len).skip(len & !3);
+        rest.fold(crc, |crc, &b| crc32_byte(crc, b))
+    }
+
     /// True when `count` entries from the `first` of the eight are `0xFF`
     /// throughout. They are found by number, not by walking a slice: from
     /// the start of the buffer the compiler knows each to be on a word
@@ -1276,15 +1294,17 @@ impl<F: Flash> Nvs<F> {
     /// caller's room), eight entries at a time and the last word padded with
     /// `0xFF` as the rest of its entry already is, then mark them written.
     /// The bytes go through the stack: `data` may be off the word boundary,
-    /// or in the flash itself.
-    fn write_data(&mut self, at: At, data: &[u8]) -> Result<()> {
+    /// or in the flash itself. Answers the CRC of `data`, taken on the way.
+    fn write_data(&mut self, at: At, data: &[u8]) -> Result<u32> {
         let first = at.index + 1;
         let mut to = at.page * PAGE_SIZE + ENTRIES_OFFSET + first * ENTRY_SIZE;
         let mut run = Run([0xFF; 8 * ENTRY_SIZE as usize]);
+        let mut crc = !0xFFFF_FFFFu32;
         for part in data.chunks(run.0.len()) {
             let words = part.len().next_multiple_of(4);
             run.0[..part.len()].copy_from_slice(part);
             run.0[part.len()..words].fill(0xFF);
+            crc = run.crc(crc, part.len());
             self.flash.write(to, &run.0[..words])?;
             to += words as u32;
         }
@@ -1293,7 +1313,8 @@ impl<F: Flash> Nvs<F> {
             first,
             data.len().div_ceil(ENTRY_SIZE as usize) as u32,
             ENTRY_WRITTEN,
-        )
+        )?;
+        Ok(!crc)
     }
 
     /// Mark the entries of the value at `at` erased: its header and, for a
@@ -1461,11 +1482,11 @@ impl<F: Flash> Nvs<F> {
                 key,
             );
             e.0[24..26].copy_from_slice(&(chunk_size as u16).to_le_bytes());
-            e.0[28..32].copy_from_slice(&crc32(chunk).to_le_bytes());
-            e.seal();
             let at = At { page, index: free };
             // data first, header last: an interrupted write leaves no header
-            self.write_data(at, chunk)?;
+            let crc = self.write_data(at, chunk)?;
+            e.0[28..32].copy_from_slice(&crc.to_le_bytes());
+            e.seal();
             self.write_entry(at, &e)?;
             *written += 1;
             offset += chunk_size;
@@ -2657,6 +2678,22 @@ mod tests {
             let mut covered = e.0[..4].to_vec();
             covered.extend_from_slice(&e.0[8..]);
             assert_eq!(e.crc(), crc32_bitwise(&covered));
+        }
+    }
+
+    /// The CRC taken a word at a time from the aligned buffer is the bitwise
+    /// one, for every length.
+    #[test]
+    fn the_crc_of_a_run_is_the_bitwise_crc() {
+        let mut run = Run([0; 256]);
+        let mut x = 7u32;
+        run.0.fill_with(|| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        });
+        for len in 0..=256 {
+            let whole = !run.crc(!0xFFFF_FFFFu32, len);
+            assert_eq!(whole, crc32_bitwise(&run.0[..len]), "{len} bytes");
         }
     }
 
