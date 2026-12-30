@@ -239,11 +239,17 @@ struct Run([u8; 8 * ENTRY_SIZE as usize]);
 
 impl Run {
     /// True when `count` entries from the `first` of the eight are `0xFF`
-    /// throughout.
+    /// throughout. They are found by number, not by walking a slice: from
+    /// the start of the buffer the compiler knows each to be on a word
+    /// boundary, and would otherwise put every word together from bytes.
     fn is_blank(&self, first: u32, count: u32) -> bool {
-        self.0[(first * ENTRY_SIZE) as usize..((first + count) * ENTRY_SIZE) as usize]
-            .chunks_exact(16)
-            .all(|four| <[u8; 16]>::try_from(four).is_ok_and(|w| u128::from_le_bytes(w) == !0))
+        (first..first + count).all(|slot| {
+            let at = (slot % 8 * ENTRY_SIZE) as usize;
+            let half = |at: usize| {
+                <[u8; 16]>::try_from(&self.0[at..at + 16]).map_or(0, u128::from_le_bytes)
+            };
+            half(at) & half(at + 16) == !0
+        })
     }
 }
 
@@ -2607,6 +2613,21 @@ mod tests {
             },
         );
         assert!(seen > 3, "{seen} copies");
+    }
+
+    /// The blank check sees one cleared bit in any byte of the entries it
+    /// is asked about, and none in the others.
+    #[test]
+    fn the_blank_check_looks_at_every_byte() {
+        let mut run = Run([0xFF; 256]);
+        for at in 0..256u32 {
+            run.0[at as usize] = !(1 << (at % 8));
+            for (first, count) in (0..8).flat_map(|f| (0..=8 - f).map(move |c| (f, c))) {
+                let hit = (first..first + count).contains(&(at / ENTRY_SIZE));
+                assert_eq!(run.is_blank(first, count), !hit, "byte {at}");
+            }
+            run.0[at as usize] = 0xFF;
+        }
     }
 
     /// The word-wise bitmap walks are the slot-by-slot ones, over random
