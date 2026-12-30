@@ -427,6 +427,7 @@ impl<'a> PcmBlock<'a> {
 #[cfg(test)]
 mod i16_view {
     use super::{as_i16, as_i16_mut};
+    use std::vec::Vec;
 
     /// The view must agree with the byte path it replaces, for every value,
     /// and must REFUSE every case where it would not.
