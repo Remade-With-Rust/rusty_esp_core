@@ -132,15 +132,23 @@ const CRC_TABLES: [[u32; 256]; 4] = {
     t
 };
 
-/// Fold `data` into a running (uninverted) CRC.
+/// Fold a little-endian word into a running CRC.
+#[inline(always)]
+fn crc32_word(crc: u32, word: u32) -> u32 {
+    let x = crc ^ word;
+    CRC_TABLES[3][(x & 0xFF) as usize]
+        ^ CRC_TABLES[2][((x >> 8) & 0xFF) as usize]
+        ^ CRC_TABLES[1][((x >> 16) & 0xFF) as usize]
+        ^ CRC_TABLES[0][(x >> 24) as usize]
+}
+
+/// Fold `data` into a running (uninverted) CRC. `data` may start anywhere, so
+/// its words are put together from bytes; [`Entry::crc`]
+/// loads them whole.
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     let mut words = data.chunks_exact(4);
     for w in &mut words {
-        let x = crc ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-        crc = CRC_TABLES[3][(x & 0xFF) as usize]
-            ^ CRC_TABLES[2][((x >> 8) & 0xFF) as usize]
-            ^ CRC_TABLES[1][((x >> 16) & 0xFF) as usize]
-            ^ CRC_TABLES[0][(x >> 24) as usize];
+        crc = crc32_word(crc, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
     }
     for &b in words.remainder() {
         crc = CRC_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
@@ -209,10 +217,15 @@ impl Entry {
     fn u32_at(&self, at: usize) -> u32 {
         u32::from_le_bytes([self.0[at], self.0[at + 1], self.0[at + 2], self.0[at + 3]])
     }
+    /// Word `i` of the eight, in one load.
+    #[inline(always)]
+    fn word(&self, i: usize) -> u32 {
+        <[u8; 4]>::try_from(&self.0[i * 4..i * 4 + 4]).map_or(0, u32::from_le_bytes)
+    }
     /// The header CRC: over bytes 0..4 and 8..32.
     fn crc(&self) -> u32 {
-        let head = crc32_update(!0xFFFF_FFFFu32, &self.0[..4]);
-        !crc32_update(head, &self.0[8..])
+        let head = crc32_word(!0xFFFF_FFFFu32, self.word(0));
+        !(2..8).fold(head, |crc, i| crc32_word(crc, self.word(i)))
     }
     fn crc_ok(&self) -> bool {
         self.crc() == self.u32_at(4)
@@ -2627,6 +2640,23 @@ mod tests {
                 assert_eq!(run.is_blank(first, count), !hit, "byte {at}");
             }
             run.0[at as usize] = 0xFF;
+        }
+    }
+
+    /// An entry's CRC, a word at a time, is the bitwise one over the bytes
+    /// before and after its own field.
+    #[test]
+    fn the_crc_of_an_entry_is_the_bitwise_crc() {
+        let mut x = 5u32;
+        for _ in 0..500 {
+            let mut e = Entry([0; 32]);
+            e.0.fill_with(|| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            });
+            let mut covered = e.0[..4].to_vec();
+            covered.extend_from_slice(&e.0[8..]);
+            assert_eq!(e.crc(), crc32_bitwise(&covered));
         }
     }
 
