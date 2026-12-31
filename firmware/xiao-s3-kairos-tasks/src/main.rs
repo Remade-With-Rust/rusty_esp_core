@@ -130,6 +130,7 @@ type K = Kernel<
     8,
     TIMERS,
     GROUPS,
+    { S3Config::TIMER_QUEUE_LENGTH },
 >;
 
 struct KernelCell(UnsafeCell<Option<K>>);
