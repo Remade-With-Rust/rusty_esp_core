@@ -1179,7 +1179,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty_esp_rtos"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rusty_rtos_core",
  "rusty_rtos_kernel-core",
@@ -1189,33 +1189,33 @@ dependencies = [
 
 [[package]]
 name = "rusty_rtos_core"
-version = "0.2.8"
+version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10e25b7fc42fe14b8c57b02fbab467875d19d51587dbc3ab7d80fab228abcb28"
+checksum = "fbff4e8a627bc179125fd11e0e825d3043b806d02d918366e456f7412024a2d1"
 
 [[package]]
 name = "rusty_rtos_kernel-core"
-version = "0.3.4"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d72abe345d9262e681fd53bd80a1e9c2e06074dae0fa388f5b9b179a8566b2dc"
+checksum = "4877495e34c5af5545afbb2c96b71c5c7000fe160aa007e8731745b4470af910"
 dependencies = [
  "rusty_rtos_core",
 ]
 
 [[package]]
 name = "rusty_rtos_port-riscv"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "814099904389fd6ab377f5bb9a19c2353d2a78e6411b539518b952fc161e8bf0"
+checksum = "4d86056bb37147a3700526b85ace7005de383da57ac442ab1164c2478e1aeeb9"
 dependencies = [
  "rusty_rtos_core",
 ]
 
 [[package]]
 name = "rusty_rtos_port-xtensa"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39ca0617250abac588eb3e63424a6e9b6d9af15322d1ef860963033c121c5ebf"
+checksum = "0501b7a463e815c9c88ada27901899eb9038ef3f892957879356d0ee111fa150"
 dependencies = [
  "rusty_rtos_core",
  "xtensa-lx 0.12.0",

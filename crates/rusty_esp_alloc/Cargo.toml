@@ -15,7 +15,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-rust-version.workspace = true
+rust-version = "1.88" # rusty_alloc 2.8 needs it
 description = "The Janus allocator seam: rusty_alloc as the global allocator, with the fixed region a chip needs."
 
 [features]
@@ -40,8 +40,8 @@ secure = ["rusty_alloc-api/secure", "rusty_alloc/secure"]
 # allocating interrupt into a panic instead of a silent hang; on 2.0.0 both are
 # quiet. 2.2.6 (2026-10-09) adds the fix that a merged free span keeps its
 # neighbour's purged flag.
-rusty_alloc-api = { version = "2.6.0", default-features = false }
-rusty_alloc = { version = "2.6.0", default-features = false }
+rusty_alloc-api = { version = "2.8.0", default-features = false }
+rusty_alloc = { version = "2.8.0", default-features = false }
 
 [lints]
 workspace = true

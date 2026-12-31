@@ -252,9 +252,11 @@ mod tests {
         // arena 32 MiB at a time, 2.4.0 purges after a real 10 ms delay, 2.5.0
         // shortens `realloc`'s entry, 2.6.0 adds an opt-in `allocator-api`
         // feature -- nothing this seam or a chip's fixed region relies on.
+        // 2.6.0 -> 2.8.0 on 2026-12-30: 1 KiB to 64 KiB blocks and aligned
+        // requests take a shorter path; it needs Rust 1.88.
         assert_eq!(
-            VERSION, "2.6.0",
-            "expected rusty_alloc 2.6.0, got {VERSION}"
+            VERSION, "2.8.0",
+            "expected rusty_alloc 2.8.0, got {VERSION}"
         );
     }
 }
