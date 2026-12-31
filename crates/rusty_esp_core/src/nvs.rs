@@ -36,11 +36,11 @@
 //! setup sessions filled the bench XIAO's 3-page identity partition (E3's
 //! C16, run 3: the adoption's record refused by the store).
 //!
-//! Replacing a value marks the old entries erased and then writes the new
-//! ones. A power loss between the two loses the key; ESP-IDF orders it the
-//! other way round at the cost of a duplicate its loader must resolve. For
-//! a key written once this window never opens, and this module says so
-//! rather than carrying the resolver.
+//! Replacing a value writes the new version whole, under other chunk
+//! numbers, and then marks the old one erased, as ESP-IDF does. A power
+//! loss in between leaves both: a reader gets the old one, and the next
+//! write or removal of that key erases whatever its value is not made of
+//! before it does anything else.
 //!
 //! The flash behind it is the [`Flash`] trait: reads and writes of
 //! four-byte-aligned words at partition-relative offsets, and page erase —
@@ -132,18 +132,32 @@ const CRC_TABLES: [[u32; 256]; 4] = {
     t
 };
 
-/// Fold `data` into a running (uninverted) CRC.
+/// Fold a little-endian word into a running CRC.
+#[inline(always)]
+fn crc32_word(crc: u32, word: u32) -> u32 {
+    let x = crc ^ word;
+    CRC_TABLES[3][(x & 0xFF) as usize]
+        ^ CRC_TABLES[2][((x >> 8) & 0xFF) as usize]
+        ^ CRC_TABLES[1][((x >> 16) & 0xFF) as usize]
+        ^ CRC_TABLES[0][(x >> 24) as usize]
+}
+
+/// Fold a byte into a running CRC.
+#[inline(always)]
+fn crc32_byte(crc: u32, b: u8) -> u32 {
+    (crc >> 8) ^ CRC_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize]
+}
+
+/// Fold `data` into a running (uninverted) CRC. `data` may start anywhere, so
+/// its words are put together from bytes; [`Entry::crc`] and [`Run::crc`]
+/// load them whole.
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     let mut words = data.chunks_exact(4);
     for w in &mut words {
-        let x = crc ^ u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-        crc = CRC_TABLES[3][(x & 0xFF) as usize]
-            ^ CRC_TABLES[2][((x >> 8) & 0xFF) as usize]
-            ^ CRC_TABLES[1][((x >> 16) & 0xFF) as usize]
-            ^ CRC_TABLES[0][(x >> 24) as usize];
+        crc = crc32_word(crc, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
     }
     for &b in words.remainder() {
-        crc = CRC_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        crc = crc32_byte(crc, b);
     }
     crc
 }
@@ -170,8 +184,10 @@ pub trait Flash {
     }
 }
 
-/// One 32-byte entry.
+/// One 32-byte entry, on a word boundary: a flash driver reads straight into
+/// it, and the CRC takes it a word at a time.
 #[derive(Clone, Copy)]
+#[repr(align(4))]
 struct Entry([u8; 32]);
 
 impl Entry {
@@ -187,10 +203,16 @@ impl Entry {
     fn chunk(&self) -> u8 {
         self.0[3]
     }
+    #[cfg(test)]
     fn key(&self) -> &[u8] {
         let field = &self.0[8..24];
         let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
         &field[..end]
+    }
+    /// `self.key() == key`, for a key without a NUL in it (none may have
+    /// one): `key`'s bytes, then the field's end or a NUL.
+    fn is_key(&self, key: &[u8]) -> bool {
+        self.0[8..24].starts_with(key) && (key.len() == 16 || self.0[8 + key.len()] == 0)
     }
     fn data(&self) -> &[u8] {
         &self.0[24..32]
@@ -201,18 +223,22 @@ impl Entry {
     fn u32_at(&self, at: usize) -> u32 {
         u32::from_le_bytes([self.0[at], self.0[at + 1], self.0[at + 2], self.0[at + 3]])
     }
-    /// The header CRC covers bytes 0..4 and 8..32.
+    /// Word `i` of the eight, in one load.
+    #[inline(always)]
+    fn word(&self, i: usize) -> u32 {
+        <[u8; 4]>::try_from(&self.0[i * 4..i * 4 + 4]).map_or(0, u32::from_le_bytes)
+    }
+    /// The header CRC: over bytes 0..4 and 8..32.
+    fn crc(&self) -> u32 {
+        let head = crc32_word(!0xFFFF_FFFFu32, self.word(0));
+        !(2..8).fold(head, |crc, i| crc32_word(crc, self.word(i)))
+    }
     fn crc_ok(&self) -> bool {
-        let mut covered = [0u8; 28];
-        covered[..4].copy_from_slice(&self.0[..4]);
-        covered[4..].copy_from_slice(&self.0[8..]);
-        crc32(&covered) == self.u32_at(4)
+        self.crc() == self.u32_at(4)
     }
     fn seal(&mut self) {
-        let mut covered = [0u8; 28];
-        covered[..4].copy_from_slice(&self.0[..4]);
-        covered[4..].copy_from_slice(&self.0[8..]);
-        self.0[4..8].copy_from_slice(&crc32(&covered).to_le_bytes());
+        let crc = self.crc();
+        self.0[4..8].copy_from_slice(&crc.to_le_bytes());
     }
     fn new(ns: u8, ty: u8, span: u8, chunk: u8, key: &[u8]) -> Self {
         let mut e = [0xFFu8; 32];
@@ -223,6 +249,38 @@ impl Entry {
         e[8..24].fill(0);
         e[8..8 + key.len()].copy_from_slice(key);
         Entry(e)
+    }
+}
+
+/// Eight entries read together, on a word boundary.
+#[repr(align(4))]
+struct Run([u8; 8 * ENTRY_SIZE as usize]);
+
+impl Run {
+    /// Fold the first `len` bytes into a running CRC.
+    fn crc(&self, mut crc: u32, len: usize) -> u32 {
+        let len = len.min(self.0.len());
+        for word in 0..len / 4 {
+            // the mask changes nothing: it shows each index to be in range
+            let b = |i: usize| self.0[((word * 4) & 0xFC) | i];
+            crc = crc32_word(crc, u32::from_le_bytes([b(0), b(1), b(2), b(3)]));
+        }
+        let rest = self.0.iter().take(len).skip(len & !3);
+        rest.fold(crc, |crc, &b| crc32_byte(crc, b))
+    }
+
+    /// True when `count` entries from the `first` of the eight are `0xFF`
+    /// throughout. They are found by number, not by walking a slice: from
+    /// the start of the buffer the compiler knows each to be on a word
+    /// boundary, and would otherwise put every word together from bytes.
+    fn is_blank(&self, first: u32, count: u32) -> bool {
+        (first..first + count).all(|slot| {
+            let at = (slot % 8 * ENTRY_SIZE) as usize;
+            let half = |at: usize| {
+                <[u8; 16]>::try_from(&self.0[at..at + 16]).map_or(0, u128::from_le_bytes)
+            };
+            half(at) & half(at + 16) == !0
+        })
     }
 }
 
@@ -247,14 +305,39 @@ pub struct Nvs<F: Flash> {
     /// Data pages in sequence order (oldest first), then their count.
     order: [u32; MAX_PAGES],
     ordered: usize,
+    /// The data pages that are active and those that are full, one bit
+    /// each, as their headers said when they were indexed: at open and
+    /// after every write to one.
+    active: u64,
+    full: u64,
+    /// The highest sequence number among them, once there is one.
+    max_seq: Option<u32>,
     /// The last namespace resolved: its name, the name's length, its index.
-    /// What a scan would answer while the partition is unchanged; every
-    /// method that writes clears it (W2 of the optimization campaign).
+    /// Good until a page is erased: a namespace is never removed or
+    /// renumbered, but its entry moves with a compaction, and may then lie
+    /// behind a damaged one that the lookup has to report (W2 of the
+    /// optimization campaign).
     ns_cache: Option<([u8; 16], u8, u8)>,
-    /// Entry headers whose CRC has been checked since the last write, one
-    /// bit each, for the first [`VERIFIED_PAGES`] pages (W17); cleared by
-    /// every method that writes.
+    /// Entry headers whose CRC has been checked, one bit each, for the
+    /// first [`VERIFIED_PAGES`] pages (W17). Entries are only ever written
+    /// into empty slots, so nothing short of the page's erase changes a
+    /// header that has been checked, and that clears its page.
     verified: [[u64; 2]; VERIFIED_PAGES],
+    /// Compactions so far: an [`At`] taken before one may name a page that
+    /// has been erased since.
+    compactions: u32,
+    /// Pages whose empty slots are known to be blank, one bit each. NOR
+    /// flash only clears bits, so a slot a power loss left half used (its
+    /// bytes down, its bitmap not) must not be written again; a page is
+    /// checked before the first append since the partition was opened.
+    blank_tail: u64,
+    /// Whether the partition has been looked over for a compaction that
+    /// lost its power, which the first write or removal does.
+    settled: bool,
+    /// A write or an erase failed since the pages were indexed: what is
+    /// remembered of them may not be so. They are indexed again before
+    /// anything else is done.
+    unsure: bool,
 }
 
 impl<F: Flash> core::fmt::Debug for Nvs<F> {
@@ -284,8 +367,15 @@ impl<F: Flash> Nvs<F> {
             pages,
             order: [0; MAX_PAGES],
             ordered: 0,
+            active: 0,
+            full: 0,
+            max_seq: None,
             ns_cache: None,
             verified: [[0; 2]; VERIFIED_PAGES],
+            compactions: 0,
+            blank_tail: 0,
+            settled: false,
+            unsure: false,
         };
         nvs.index_pages()?;
         Ok(nvs)
@@ -319,9 +409,15 @@ impl<F: Flash> Nvs<F> {
     fn index_pages(&mut self) -> Result<()> {
         let mut seqs = [0u32; MAX_PAGES];
         let mut n = 0usize;
+        let (mut active, mut full) = (0u64, 0u64);
         for page in 0..self.pages {
             let h = self.header(page)?;
             if h.state == STATE_ACTIVE || h.state == STATE_FULL {
+                *if h.state == STATE_ACTIVE {
+                    &mut active
+                } else {
+                    &mut full
+                } |= 1 << page;
                 // insertion sort: MAX_PAGES is small and this runs once
                 let mut i = n;
                 while i > 0 && seqs[i - 1] > h.seq {
@@ -335,6 +431,46 @@ impl<F: Flash> Nvs<F> {
             }
         }
         self.ordered = n;
+        self.active = active;
+        self.full = full;
+        self.max_seq = n.checked_sub(1).map(|last| seqs[last]);
+        Ok(())
+    }
+
+    /// `page` was erased: its headers are to be checked again, and the
+    /// namespace looked up again.
+    fn forget(&mut self, page: u32) {
+        self.ns_cache = None;
+        if let Some(headers) = self.verified.get_mut(page as usize) {
+            *headers = [0; 2];
+        }
+    }
+
+    /// An operation that writes has failed, and may have left the flash in
+    /// between: nothing remembered of it holds any more.
+    #[cold]
+    #[inline(never)]
+    fn failed(&mut self) {
+        self.unsure = true;
+        self.settled = false;
+        self.blank_tail = 0;
+        self.ns_cache = None;
+        self.verified = [[0; 2]; VERIFIED_PAGES];
+    }
+
+    /// Index the pages again after a failure, as an open would.
+    fn be_sure(&mut self) -> Result<()> {
+        if self.unsure {
+            return self.index_again();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn index_again(&mut self) -> Result<()> {
+        self.index_pages()?;
+        self.unsure = false;
         Ok(())
     }
 
@@ -349,31 +485,90 @@ impl<F: Flash> Nvs<F> {
         (bitmap[bit / 8] >> (bit & 7)) & 0b11
     }
 
+    /// The first slot at or after `from` in `state`, `ENTRIES_PER_PAGE`
+    /// when there is none: sixteen slots to a word of the bitmap.
+    fn next_in(bitmap: &[u8; 32], from: u32, state: u8) -> u32 {
+        Self::next_slot(bitmap, from, |word| slots_in(word, state))
+    }
+
+    /// The first slot at or after `from` that `slots` picks out of its word
+    /// of the bitmap (the low bit of each slot, as [`slots_in`] answers).
+    fn next_slot(bitmap: &[u8; 32], from: u32, slots: impl Fn(u32) -> u32) -> u32 {
+        let mut mask = !0u32 << ((from % 16) * 2);
+        for (i, w) in bitmap
+            .chunks_exact(4)
+            .enumerate()
+            .skip((from / 16) as usize)
+        {
+            let hit = slots(u32::from_le_bytes([w[0], w[1], w[2], w[3]])) & mask;
+            if hit != 0 {
+                return (i as u32 * 16 + hit.trailing_zeros() / 2).min(ENTRIES_PER_PAGE);
+            }
+            mask = !0;
+        }
+        ENTRIES_PER_PAGE
+    }
+
+    /// The slot after the last one that is not empty, 0 when all are.
+    fn marked_end(bitmap: &[u8; 32]) -> u32 {
+        for (i, w) in bitmap.chunks_exact(4).enumerate().rev() {
+            let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            let hit = !slots_in(word, ENTRY_EMPTY) & 0x5555_5555;
+            // the two slots the last word has over are not entries
+            let hit = if i == 7 { hit & 0x0FFF_FFFF } else { hit };
+            if hit != 0 {
+                return i as u32 * 16 + (31 - hit.leading_zeros()) / 2 + 1;
+            }
+        }
+        0
+    }
+
+    /// The slots of a page in `state`.
+    fn count_in(bitmap: &[u8; 32], state: u8) -> u32 {
+        // the two slots a page's last word has over are not entries
+        bitmap
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(i, w)| {
+                let slots = slots_in(u32::from_le_bytes([w[0], w[1], w[2], w[3]]), state);
+                (if i == 7 { slots & 0x0FFF_FFFF } else { slots }).count_ones()
+            })
+            .sum()
+    }
+
     fn entry(&mut self, at: At) -> Result<Entry> {
-        let mut e = [0u8; 32];
+        let mut e = Entry([0u8; 32]);
+        self.read_entry(at, &mut e)?;
+        Ok(e)
+    }
+
+    fn read_entry(&mut self, at: At, e: &mut Entry) -> Result<()> {
         self.flash.read(
             at.page * PAGE_SIZE + ENTRIES_OFFSET + at.index * ENTRY_SIZE,
-            &mut e,
-        )?;
-        Ok(Entry(e))
+            &mut e.0,
+        )
     }
 
     /// Visit every written entry header, oldest page first, in order;
     /// data entries are stepped over by their header's span. The visitor
     /// returns `true` to stop.
     fn scan(&mut self, mut visit: impl FnMut(At, &Entry) -> bool) -> Result<()> {
+        // every header and every bitmap is read into the same two places
+        let mut e = Entry([0u8; 32]);
+        let mut bitmap = [0u8; 32];
         for i in 0..self.ordered {
             let page = self.order[i];
-            let bitmap = self.bitmap(page)?;
+            self.flash
+                .read(page * PAGE_SIZE + BITMAP_OFFSET, &mut bitmap)?;
             let mut index = 0u32;
             while index < ENTRIES_PER_PAGE {
                 match Self::entry_state(&bitmap, index) {
                     ENTRY_WRITTEN => {
                         let at = At { page, index };
-                        let e = self.entry(at)?;
-                        // a header checked since the last write is not
-                        // checked again (W17); the flash cannot have
-                        // changed under it
+                        self.read_entry(at, &mut e)?;
+                        // a header that has been checked is not checked
+                        // again (W17): the flash cannot have changed under
+                        // it since
                         let (p, w, bit) =
                             (page as usize, (index / 64) as usize, 1u64 << (index % 64));
                         let known = p < VERIFIED_PAGES && self.verified[p][w] & bit != 0;
@@ -390,7 +585,13 @@ impl<F: Flash> Nvs<F> {
                         }
                         index += e.span();
                     }
-                    ENTRY_ERASED => index += 1,
+                    ENTRY_ERASED => {
+                        // a rewritten value leaves a run of them: to the
+                        // next slot that is not
+                        index = Self::next_slot(&bitmap, index, |word| {
+                            !slots_in(word, ENTRY_ERASED) & 0x5555_5555
+                        });
+                    }
                     // an empty slot ends the page: entries are appended in order
                     _ => break,
                 }
@@ -421,7 +622,7 @@ impl<F: Flash> Nvs<F> {
     fn namespace_index_scan(&mut self, name: &[u8]) -> Result<Option<u8>> {
         let mut found = None;
         self.scan(|_, e| {
-            if e.ns() == 0 && e.ty() == TYPE_U8 && e.key() == name {
+            if e.ns() == 0 && e.ty() == TYPE_U8 && e.is_key(name) {
                 found = Some(e.data()[0]);
                 true
             } else {
@@ -451,7 +652,7 @@ impl<F: Flash> Nvs<F> {
     fn find_chunk(&mut self, ns: u8, key: &[u8], chunk: u8) -> Result<Option<(At, Entry)>> {
         let mut found = None;
         self.scan(|at, e| {
-            if e.ns() == ns && e.ty() == TYPE_BLOB_DATA && e.chunk() == chunk && e.key() == key {
+            if e.ns() == ns && e.ty() == TYPE_BLOB_DATA && e.chunk() == chunk && e.is_key(key) {
                 found = Some((at, *e));
                 true
             } else {
@@ -461,26 +662,53 @@ impl<F: Flash> Nvs<F> {
         Ok(found)
     }
 
-    /// Copy `len` data bytes that follow the header at `at` into `out`,
-    /// checking them against `crc`.
-    fn read_data(&mut self, at: At, len: usize, crc: u32, out: &mut [u8]) -> Result<()> {
+    /// [`Self::find_chunk`], from the notes of the scan that found the
+    /// value when it is among them.
+    fn chunk_noted(
+        &mut self,
+        ns: u8,
+        key: &[u8],
+        chunk: u8,
+        noted: &Noted,
+    ) -> Result<Option<(At, Entry)>> {
+        match noted.iter().flatten().find(|(n, _, _)| *n == chunk) {
+            Some(&(_, at, e)) => Ok(Some((at, e))),
+            None => self.find_chunk(ns, key, chunk),
+        }
+    }
+
+    /// The `stored` data bytes that follow the header at `at`, checked
+    /// against `crc`, the first `out.len()` of them into `out`: all of a
+    /// blob's, all but the NUL of a string's. They lie in one run, so the
+    /// whole words are read in one, straight to where they go. An `out` off
+    /// the word boundary gets them entry by entry instead: a flash driver
+    /// would have to bounce it, and `esp-storage` does that through 4 KB of
+    /// stack.
+    fn read_data(&mut self, at: At, stored: usize, crc: u32, out: &mut [u8]) -> Result<()> {
+        let first = at.index + 1;
+        if first as usize + stored.div_ceil(ENTRY_SIZE as usize) > ENTRIES_PER_PAGE as usize {
+            return Err(Error::Corrupt);
+        }
+        let from = at.page * PAGE_SIZE + ENTRIES_OFFSET + first * ENTRY_SIZE;
         let mut running = !0xFFFF_FFFFu32;
         let mut done = 0usize;
-        let mut index = at.index + 1;
-        while done < len {
-            if index >= ENTRIES_PER_PAGE {
-                return Err(Error::Corrupt);
+        while done < stored {
+            let rest = &mut out[done..];
+            let whole = rest.len() & !3;
+            if whole > 0 && rest.as_ptr() as usize % 4 == 0 {
+                self.flash.read(from + done as u32, &mut rest[..whole])?;
+                running = crc32_update(running, &rest[..whole]);
+                done += whole;
+            } else {
+                let mut e = Entry([0; ENTRY_SIZE as usize]);
+                let take = (stored - done).min(e.0.len());
+                self.flash
+                    .read(from + done as u32, &mut e.0[..take.next_multiple_of(4)])?;
+                running = crc32_update(running, &e.0[..take]);
+                let kept = take.min(rest.len());
+                rest[..kept].copy_from_slice(&e.0[..kept]);
+                done += take;
             }
-            let e = self.entry(At {
-                page: at.page,
-                index,
-            })?;
-            let take = (len - done).min(ENTRY_SIZE as usize);
-            out[done..done + take].copy_from_slice(&e.0[..take]);
-            // the CRC over the bytes as they stream past
-            running = crc32_update(running, &e.0[..take]);
-            done += take;
-            index += 1;
         }
         if !running != crc {
             return Err(Error::Corrupt);
@@ -496,6 +724,7 @@ impl<F: Flash> Nvs<F> {
     pub fn get(&mut self, ns: &str, key: &str, out: &mut [u8]) -> Result<Option<usize>> {
         check_namespace(ns)?;
         check_key(key)?;
+        self.be_sure()?;
         let Some(ns) = self.namespace_index(ns.as_bytes())? else {
             return Ok(None);
         };
@@ -517,10 +746,7 @@ impl<F: Flash> Nvs<F> {
                 let mut done = 0usize;
                 for c in 0..count {
                     let chunk = start.wrapping_add(c);
-                    let found = match noted.iter().flatten().find(|(n, _, _)| *n == chunk) {
-                        Some(&(_, cat, ce)) => Some((cat, ce)),
-                        None => self.find_chunk(ns, key.as_bytes(), chunk)?,
-                    };
+                    let found = self.chunk_noted(ns, key.as_bytes(), chunk, &noted)?;
                     let Some((cat, ce)) = found else {
                         return Err(Error::Corrupt);
                     };
@@ -548,35 +774,7 @@ impl<F: Flash> Nvs<F> {
                 if out.len() < want {
                     return Err(Error::BufferTooSmall { needed: want });
                 }
-                if e.ty() == TYPE_SZ {
-                    // the CRC covers the NUL: read through a scratch entry at a time
-                    let mut scratch = [0u8; 32];
-                    let mut running = !0xFFFF_FFFFu32;
-                    let mut done = 0usize;
-                    let mut index = at.index + 1;
-                    while done < stored {
-                        if index >= ENTRIES_PER_PAGE {
-                            return Err(Error::Corrupt);
-                        }
-                        let de = self.entry(At {
-                            page: at.page,
-                            index,
-                        })?;
-                        scratch.copy_from_slice(&de.0);
-                        let take = (stored - done).min(32);
-                        // the string's bytes without the NUL, the CRC over all
-                        let keep = take.min(want.saturating_sub(done));
-                        out[done..done + keep].copy_from_slice(&scratch[..keep]);
-                        running = crc32_update(running, &scratch[..take]);
-                        done += take;
-                        index += 1;
-                    }
-                    if !running != crc {
-                        return Err(Error::Corrupt);
-                    }
-                } else {
-                    self.read_data(at, stored, crc, &mut out[..stored])?;
-                }
+                self.read_data(at, stored, crc, &mut out[..want])?;
                 Ok(Some(want))
             }
             ty => {
@@ -596,10 +794,11 @@ impl<F: Flash> Nvs<F> {
         }
     }
 
-    /// `find`, skipping `BLOB_DATA` chunks (they carry the key too).
-    /// [`Nvs::find_not_chunk`], noting the first header of each chunk number
-    /// of `key` it passes (up to [`NOTED`] numbers; the first occurrence
-    /// only, so a noted chunk is the one `find_chunk` would find).
+    /// The entry that names the value under `key` in `ns` (its `BLOB_DATA`
+    /// chunks carry the key too, and are not it), noting the first header
+    /// of each chunk number of `key` it passes (up to [`NOTED`] numbers; the
+    /// first occurrence only, so a noted chunk is the one `find_chunk` would
+    /// find).
     fn find_not_chunk_noting(
         &mut self,
         ns: u8,
@@ -608,7 +807,7 @@ impl<F: Flash> Nvs<F> {
     ) -> Result<Option<(At, Entry)>> {
         let mut found = None;
         self.scan(|at, e| {
-            if e.ns() != ns || e.key() != key {
+            if e.ns() != ns || !e.is_key(key) {
                 return false;
             }
             if e.ty() != TYPE_BLOB_DATA {
@@ -631,7 +830,7 @@ impl<F: Flash> Nvs<F> {
     fn find_not_chunk(&mut self, ns: u8, key: &[u8]) -> Result<Option<(At, Entry)>> {
         let mut found = None;
         self.scan(|at, e| {
-            if e.ns() == ns && e.ty() != TYPE_BLOB_DATA && e.key() == key {
+            if e.ns() == ns && e.ty() != TYPE_BLOB_DATA && e.is_key(key) {
                 found = Some((at, *e));
                 true
             } else {
@@ -641,77 +840,173 @@ impl<F: Flash> Nvs<F> {
         Ok(found)
     }
 
+    /// The value under `key` in `ns`, the one a reader gets, after erasing
+    /// whatever else is there under that key: the chunks of a write that
+    /// lost its power before its index was down, or the whole new version
+    /// of one that lost it before the old version was erased. Left alone,
+    /// either answers for the next version written under its chunk numbers.
+    /// The value's own chunks are noted on the way, as a `get` notes them.
+    fn only_value(&mut self, ns: u8, key: &[u8], noted: &mut Noted) -> Result<Option<(At, Entry)>> {
+        let mut value: Option<(At, Entry)> = None;
+        let mut twice = false;
+        let mut seen = ChunkSet::default();
+        self.scan(|at, e| {
+            if e.ns() == ns && e.is_key(key) {
+                if e.ty() == TYPE_BLOB_DATA {
+                    if !seen.insert(e.chunk()) {
+                        twice = true;
+                    } else if let Some(free) = noted.iter_mut().find(|slot| slot.is_none()) {
+                        *free = Some((e.chunk(), at, *e));
+                    }
+                } else if value.is_none() {
+                    value = Some((at, *e));
+                } else {
+                    twice = true;
+                }
+            }
+            false
+        })?;
+        let own = ChunkSet::of(value.as_ref().map(|(_, e)| e));
+        if !twice && seen.within(&own) {
+            return Ok(value);
+        }
+        loop {
+            let mut stray = None;
+            let mut index = false;
+            let mut kept = ChunkSet::default();
+            self.scan(|at, e| {
+                if e.ns() != ns || !e.is_key(key) {
+                    return false;
+                }
+                let keep = if e.ty() == TYPE_BLOB_DATA {
+                    own.contains(e.chunk()) && kept.insert(e.chunk())
+                } else {
+                    !core::mem::replace(&mut index, true)
+                };
+                if !keep {
+                    stray = Some((at, *e));
+                }
+                !keep
+            })?;
+            let Some((at, e)) = stray else {
+                return Ok(value);
+            };
+            self.erase_span(at, &e)?;
+        }
+    }
+
     // ---- writing ---------------------------------------------------------
 
     /// Clear bits in the entry-state bitmap: the two bits of `index` to
-    /// `state`, through the aligned word that holds them.
+    /// `state`.
     fn mark(&mut self, page: u32, index: u32, state: u8) -> Result<()> {
-        let bit = index * 2;
-        let byte = BITMAP_OFFSET + bit / 8;
-        let word = byte & !3;
-        let mut w = [0u8; 4];
-        self.flash.read(page * PAGE_SIZE + word, &mut w)?;
-        let i = (byte - word) as usize;
-        w[i] &= !(0b11 << (bit & 7)) | (state << (bit & 7));
-        self.flash.write(page * PAGE_SIZE + word, &w)
+        self.mark_run(page, index, 1, state)
     }
 
-    /// The first empty slot of `page`, or `ENTRIES_PER_PAGE` when full.
+    /// [`Self::mark`] for the `count` slots from `first`, a word of the
+    /// bitmap (sixteen slots) at a time and the last slots first: a value's
+    /// header is in front of its data, and must not be erased before it.
+    fn mark_run(&mut self, page: u32, first: u32, count: u32, state: u8) -> Result<()> {
+        let mut end = first + count;
+        while end > first {
+            let start = first.max((end - 1) & !15);
+            // two bits a slot, from `start` to `end` within their word
+            let slots = (!0u32 >> (32 - 2 * (end - start))) << (2 * (start % 16));
+            let at = page * PAGE_SIZE + BITMAP_OFFSET + start / 16 * 4;
+            // a `1` leaves its bit as it is, so the other slots of the word
+            // need not be read first
+            let word = !slots | (u32::from(state) * 0x5555_5555);
+            self.flash.write(at, &word.to_le_bytes())?;
+            end = start;
+        }
+        Ok(())
+    }
+
+    /// The slot the next entry of `page` goes to, or `ENTRIES_PER_PAGE`
+    /// when it is full: the first empty one, with only blank slots after it.
+    ///
+    /// A write that lost its power leaves slots with bytes in them behind
+    /// the last entry: marked (a value's data goes down before its header)
+    /// or not. The first time a page is asked for since the partition was
+    /// opened, those are marked erased and stepped over, as ESP-IDF does
+    /// when it loads a page; writing into them would `AND` two values.
     fn next_free(&mut self, page: u32) -> Result<u32> {
         let bitmap = self.bitmap(page)?;
-        Ok((0..ENTRIES_PER_PAGE)
-            .find(|&i| Self::entry_state(&bitmap, i) == ENTRY_EMPTY)
-            .unwrap_or(ENTRIES_PER_PAGE))
-    }
-
-    /// The active page, if there is one.
-    fn active_page(&mut self) -> Result<Option<u32>> {
-        for i in 0..self.ordered {
-            let page = self.order[i];
-            if self.header(page)?.state == STATE_ACTIVE {
-                return Ok(Some(page));
+        let free = Self::next_in(&bitmap, 0, ENTRY_EMPTY);
+        if self.blank_tail & (1 << page) != 0 {
+            return Ok(free);
+        }
+        let mut end = Self::marked_end(&bitmap).max(free);
+        let mut run = Run([0; 8 * ENTRY_SIZE as usize]);
+        for first in (free..ENTRIES_PER_PAGE).step_by(8) {
+            let slots = (ENTRIES_PER_PAGE - first).min(8);
+            self.flash.read(
+                page * PAGE_SIZE + ENTRIES_OFFSET + first * ENTRY_SIZE,
+                &mut run.0[..(slots * ENTRY_SIZE) as usize],
+            )?;
+            if !run.is_blank(0, slots) {
+                let last = (0..slots).rev().find(|&slot| !run.is_blank(slot, 1));
+                end = end.max(first + last.map_or(0, |slot| slot + 1));
             }
         }
-        Ok(None)
+        self.mark_run(page, free, end - free, ENTRY_ERASED)?;
+        self.blank_tail |= 1 << page;
+        Ok(end)
+    }
+
+    /// The active page, if there is one: the oldest, were there several.
+    fn active_page(&self) -> Option<u32> {
+        let data = &self.order[..self.ordered];
+        data.iter().copied().find(|&p| self.active & (1 << p) != 0)
     }
 
     /// Bring a free page into use as the active one: erase it if it is not
     /// blank, write its header with the next sequence number. The last free
     /// page is the reserve NVS keeps: rather than take it, a full page with
     /// erased entries is compacted into it ([`Self::compact`]), and the
-    /// compacted page comes back as the active one.
-    fn activate_page(&mut self) -> Result<u32> {
-        let mut free = 0u32;
-        let mut first = None;
-        let mut max_seq = None;
-        for page in 0..self.pages {
-            let h = self.header(page)?;
-            if h.state == STATE_ACTIVE || h.state == STATE_FULL {
-                max_seq = Some(max_seq.map_or(h.seq, |m: u32| m.max(h.seq)));
-            } else {
-                free += 1;
-                if first.is_none() {
-                    first = Some((page, h.state));
-                }
-            }
-        }
-        let Some((page, state)) = first else {
+    /// compacted page comes back as the active one. `entries` is what the
+    /// caller wants room for.
+    fn activate_page(&mut self, entries: u32) -> Result<u32> {
+        let mut free = self.free_pages();
+        let Some(page) = free.next() else {
             return Err(Error::BufferTooSmall { needed: 0 });
         };
-        if free < 2 {
-            return self.compact(page, state, max_seq);
+        if free.next().is_none() {
+            return self.compact(page, entries);
         }
-        self.start_page(page, state, max_seq)?;
+        self.start_page(page)?;
         Ok(page)
     }
 
+    /// The pages that hold no data.
+    fn free_pages(&self) -> impl Iterator<Item = u32> + use<F> {
+        let data = self.active | self.full;
+        (0..self.pages).filter(move |page| data & (1 << page) == 0)
+    }
+
+    /// True when every byte of `page` is `0xFF`.
+    fn is_blank(&mut self, page: u32) -> Result<bool> {
+        let mut run = Run([0; 8 * ENTRY_SIZE as usize]);
+        for at in (0..PAGE_SIZE).step_by(run.0.len()) {
+            self.flash.read(page * PAGE_SIZE + at, &mut run.0)?;
+            if !run.is_blank(0, 8) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// `page`, free, becomes the active page with the next sequence number
-    /// (erased first unless blank).
-    fn start_page(&mut self, page: u32, state: u32, max_seq: Option<u32>) -> Result<()> {
-        if state != STATE_UNINITIALIZED {
+    /// (erased first unless blank, all of it: an erase cut short can leave
+    /// a blank header over old bytes).
+    fn start_page(&mut self, page: u32) -> Result<()> {
+        let state = self.header(page)?.state;
+        let known = self.blank_tail & (1 << page) != 0;
+        if state != STATE_UNINITIALIZED || !(known || self.is_blank(page)?) {
             self.flash.erase_page(page * PAGE_SIZE)?;
         }
-        let seq = max_seq.map_or(0, |m| m.wrapping_add(1));
+        self.blank_tail |= 1 << page;
+        let seq = self.max_seq.map_or(0, |m| m.wrapping_add(1));
         let mut h = [0xFFu8; 32];
         h[0..4].copy_from_slice(&STATE_ACTIVE.to_le_bytes());
         h[4..8].copy_from_slice(&seq.to_le_bytes());
@@ -719,7 +1014,49 @@ impl<F: Flash> Nvs<F> {
         let crc = crc32(&h[4..28]);
         h[28..32].copy_from_slice(&crc.to_le_bytes());
         self.flash.write(page * PAGE_SIZE, &h)?;
-        self.index_pages()
+        self.reindex(page)
+    }
+
+    /// Take in the header just written to `page`, read back and checked:
+    /// only that page's place in the index can have changed.
+    fn reindex(&mut self, page: u32) -> Result<()> {
+        let h = self.header(page)?;
+        let bit = 1 << page;
+        let new = (self.active | self.full) & bit == 0;
+        // a page new to the index is the newest, unless the sequence wrapped
+        let last = !new || self.max_seq.is_none_or(|m| h.seq > m);
+        let set = match h.state {
+            STATE_ACTIVE if last => &mut self.active,
+            STATE_FULL if last => &mut self.full,
+            _ => return self.index_pages(),
+        };
+        *set |= bit;
+        if h.state == STATE_FULL {
+            self.active &= !bit;
+        }
+        if new {
+            self.order[self.ordered] = page;
+            self.ordered += 1;
+            self.max_seq = Some(h.seq);
+        }
+        Ok(())
+    }
+
+    /// Take `page`, erased, out of the index.
+    fn unindex(&mut self, page: u32) -> Result<()> {
+        let pages = &mut self.order[..self.ordered];
+        if pages.last() == Some(&page) {
+            // the highest number goes with it, which a compaction does only
+            // once the numbers have wrapped
+            return self.index_pages();
+        }
+        if let Some(i) = pages.iter().position(|&p| p == page) {
+            pages.copy_within(i + 1.., i);
+            self.ordered -= 1;
+        }
+        self.active &= !(1 << page);
+        self.full &= !(1 << page);
+        Ok(())
     }
 
     /// Reclaim the erased entries of one full page, into the reserve page
@@ -729,57 +1066,132 @@ impl<F: Flash> Nvs<F> {
     /// is erased and is the new reserve. Until that erase every value is in
     /// flash twice, identical. `Err(BufferTooSmall)` when no full page has
     /// anything to reclaim: the partition is truly full.
-    fn compact(&mut self, target: u32, target_state: u32, max_seq: Option<u32>) -> Result<u32> {
-        let mut victim: Option<(u32, u32)> = None;
+    ///
+    /// A page that would come back with `entries` free slots goes before one
+    /// that would not, and counts even with nothing erased on it: a scrub, or
+    /// a write that failed, marks the active page full with its slots unused,
+    /// and nothing else would give them back. With `entries` 0 only erased
+    /// entries count.
+    fn compact(&mut self, target: u32, entries: u32) -> Result<u32> {
+        let mut victim: Option<(u32, (bool, u32))> = None;
         for page in 0..self.pages {
-            if self.header(page)?.state != STATE_FULL {
+            if self.full & (1 << page) == 0 {
                 continue;
             }
             let bitmap = self.bitmap(page)?;
-            let erased = (0..ENTRIES_PER_PAGE)
-                .filter(|&i| Self::entry_state(&bitmap, i) == ENTRY_ERASED)
-                .count() as u32;
-            if erased > 0 && victim.is_none_or(|(_, most)| erased > most) {
-                victim = Some((page, erased));
+            let erased = Self::count_in(&bitmap, ENTRY_ERASED);
+            let written = Self::count_in(&bitmap, ENTRY_WRITTEN);
+            let roomy = entries > 0 && ENTRIES_PER_PAGE - written >= entries;
+            let gain = (roomy, erased);
+            if gain > (false, 0) && victim.is_none_or(|(_, most)| gain > most) {
+                victim = Some((page, gain));
             }
         }
         let Some((victim, _)) = victim else {
             return Err(Error::BufferTooSmall { needed: 0 });
         };
-        self.start_page(target, target_state, max_seq)?;
+        self.start_page(target)?;
         let bitmap = self.bitmap(victim)?;
         let mut i = 0u32;
         let mut free = 0u32;
-        while i < ENTRIES_PER_PAGE {
-            if Self::entry_state(&bitmap, i) != ENTRY_WRITTEN {
-                i += 1;
-                continue;
+        let mut run = Run([0; 8 * ENTRY_SIZE as usize]);
+        loop {
+            i = Self::next_in(&bitmap, i, ENTRY_WRITTEN);
+            if i >= ENTRIES_PER_PAGE {
+                break;
             }
             let e = self.entry(At {
                 page: victim,
                 index: i,
             })?;
             let span = e.span().clamp(1, ENTRIES_PER_PAGE - i);
-            for k in 0..span {
-                let mut raw = [0u8; ENTRY_SIZE as usize];
-                self.flash.read(
-                    victim * PAGE_SIZE + ENTRIES_OFFSET + (i + k) * ENTRY_SIZE,
-                    &mut raw,
-                )?;
-                self.flash.write(
-                    target * PAGE_SIZE + ENTRIES_OFFSET + (free + k) * ENTRY_SIZE,
-                    &raw,
-                )?;
-                self.mark(target, free + k, ENTRY_WRITTEN)?;
+            // header and data in runs of up to eight entries, the data's
+            // marks before the header's
+            let from = victim * PAGE_SIZE + ENTRIES_OFFSET + i * ENTRY_SIZE;
+            let to = target * PAGE_SIZE + ENTRIES_OFFSET + free * ENTRY_SIZE;
+            let bytes = span * ENTRY_SIZE;
+            for at in (0..bytes).step_by(run.0.len()) {
+                let run = &mut run.0[..(bytes - at).min(8 * ENTRY_SIZE) as usize];
+                self.flash.read(from + at, run)?;
+                self.flash.write(to + at, run)?;
             }
+            self.mark_run(target, free, span, ENTRY_WRITTEN)?;
             free += span;
             i += span;
         }
         self.flash.erase_page(victim * PAGE_SIZE)?;
-        self.ns_cache = None;
-        self.verified = [[0; 2]; VERIFIED_PAGES];
-        self.index_pages()?;
+        self.blank_tail |= 1 << victim;
+        self.compactions = self.compactions.wrapping_add(1);
+        self.forget(victim);
+        self.unindex(victim)?;
         Ok(target)
+    }
+
+    /// Undo a compaction that lost its power between the first entry copied
+    /// and the old page's erase, before anything is written: the newest page
+    /// is then a copy of part of an older one, and holds a second version of
+    /// each value that no later write or removal would find. The older page
+    /// is whole until its erase, so the copy is what goes. A newest page
+    /// with anything of its own on it is left as it is.
+    fn settle(&mut self) -> Result<()> {
+        if self.settled {
+            return Ok(());
+        }
+        self.be_sure()?;
+        if self.ordered >= 2 {
+            let newest = self.order[self.ordered - 1];
+            let bitmap = self.bitmap(newest)?;
+            let undo = match Self::entry_state(&bitmap, 0) {
+                // nothing copied yet: only the reserve is to be given back
+                ENTRY_EMPTY => self.ordered as u32 == self.pages,
+                ENTRY_WRITTEN => {
+                    let mut copy = false;
+                    for i in 0..self.ordered - 1 {
+                        copy = copy || self.is_copy(newest, &bitmap, self.order[i])?;
+                    }
+                    copy
+                }
+                _ => false,
+            };
+            if undo {
+                self.flash.erase_page(newest * PAGE_SIZE)?;
+                self.blank_tail |= 1 << newest;
+                self.forget(newest);
+                self.index_pages()?;
+            }
+        }
+        self.settled = true;
+        Ok(())
+    }
+
+    /// True when the entries of `page` are the first live entries of `of`,
+    /// in order: what a compaction of `of` into `page` writes. An entry's
+    /// header carries its key, its size and its data's CRC, so headers that
+    /// are equal name equal values.
+    fn is_copy(&mut self, page: u32, bitmap: &[u8; 32], of: u32) -> Result<bool> {
+        let live = self.bitmap(of)?;
+        let (mut index, mut from) = (0, 0);
+        while index < ENTRIES_PER_PAGE && Self::entry_state(bitmap, index) == ENTRY_WRITTEN {
+            from = Self::next_in(&live, from, ENTRY_WRITTEN);
+            if from >= ENTRIES_PER_PAGE {
+                return Ok(false);
+            }
+            let e = self.entry(At { page, index })?;
+            if self
+                .entry(At {
+                    page: of,
+                    index: from,
+                })?
+                .0
+                != e.0
+            {
+                return Ok(false);
+            }
+            index += e.span();
+            from += e.span();
+        }
+        // an erased slot after the copies is a value that came later
+        Ok(index >= ENTRIES_PER_PAGE || Self::entry_state(bitmap, index) == ENTRY_EMPTY)
     }
 
     /// Erase every value that is no longer live from the flash itself.
@@ -795,16 +1207,29 @@ impl<F: Flash> Nvs<F> {
     /// out. Returns the pages scrubbed. Every live value survives it, as
     /// [`Self::compact`] guarantees for one page.
     pub fn scrub(&mut self) -> Result<u32> {
+        let done = self.scrub_in();
+        if done.is_err() {
+            self.failed();
+        }
+        done
+    }
+
+    fn scrub_in(&mut self) -> Result<u32> {
         let mut scrubbed = 0;
+        self.settle()?;
+        // what a cut-off write left behind the last entry is stale too, and
+        // must not be taken for entries when its page is compacted
+        if let Some(active) = self.active_page() {
+            self.next_free(active)?;
+        }
         loop {
             let mut stale = false;
             for page in 0..self.pages {
-                let state = self.header(page)?.state;
-                if state != STATE_ACTIVE && state != STATE_FULL {
+                if (self.active | self.full) & (1 << page) == 0 {
                     continue;
                 }
                 let bitmap = self.bitmap(page)?;
-                if (0..ENTRIES_PER_PAGE).any(|i| Self::entry_state(&bitmap, i) == ENTRY_ERASED) {
+                if Self::next_in(&bitmap, 0, ENTRY_ERASED) < ENTRIES_PER_PAGE {
                     stale = true;
                     break;
                 }
@@ -814,23 +1239,13 @@ impl<F: Flash> Nvs<F> {
             }
             // one active page at a time: the current one becomes full, so it
             // can be a victim and the compacted page is the only active one
-            if let Some(active) = self.active_page()? {
+            if let Some(active) = self.active_page() {
                 self.mark_full(active)?;
             }
-            let mut target = None;
-            let mut max_seq = None;
-            for page in 0..self.pages {
-                let h = self.header(page)?;
-                if h.state == STATE_ACTIVE || h.state == STATE_FULL {
-                    max_seq = Some(max_seq.map_or(h.seq, |m: u32| m.max(h.seq)));
-                } else if target.is_none() {
-                    target = Some((page, h.state));
-                }
-            }
-            let Some((page, state)) = target else {
+            let Some(page) = self.free_pages().next() else {
                 return Err(Error::BufferTooSmall { needed: 0 });
             };
-            self.compact(page, state, max_seq)?;
+            self.compact(page, 0)?;
             scrubbed += 1;
         }
     }
@@ -838,7 +1253,7 @@ impl<F: Flash> Nvs<F> {
     fn mark_full(&mut self, page: u32) -> Result<()> {
         self.flash
             .write(page * PAGE_SIZE, &STATE_FULL.to_le_bytes())?;
-        self.index_pages()
+        self.reindex(page)
     }
 
     /// The active page with at least `entries` free slots, moving to a
@@ -846,7 +1261,7 @@ impl<F: Flash> Nvs<F> {
     /// compacted one with entries already on it; one that is still short is
     /// marked full and the next taken, once.
     fn page_with_room(&mut self, entries: u32) -> Result<(u32, u32)> {
-        if let Some(page) = self.active_page()? {
+        if let Some(page) = self.active_page() {
             let free = self.next_free(page)?;
             if ENTRIES_PER_PAGE - free >= entries {
                 return Ok((page, free));
@@ -854,7 +1269,7 @@ impl<F: Flash> Nvs<F> {
             self.mark_full(page)?;
         }
         for _ in 0..2 {
-            let page = self.activate_page()?;
+            let page = self.activate_page(entries)?;
             let free = self.next_free(page)?;
             if ENTRIES_PER_PAGE - free >= entries {
                 return Ok((page, free));
@@ -876,28 +1291,39 @@ impl<F: Flash> Nvs<F> {
     }
 
     /// Write `data` into the entries after `at` (already counted in the
-    /// caller's room), padded with `0xFF`, and mark them written.
-    fn write_data(&mut self, at: At, data: &[u8]) -> Result<()> {
-        for (i, chunk) in data.chunks(ENTRY_SIZE as usize).enumerate() {
-            let index = at.index + 1 + i as u32;
-            let mut e = [0xFFu8; 32];
-            e[..chunk.len()].copy_from_slice(chunk);
-            self.flash.write(
-                at.page * PAGE_SIZE + ENTRIES_OFFSET + index * ENTRY_SIZE,
-                &e,
-            )?;
-            self.mark(at.page, index, ENTRY_WRITTEN)?;
+    /// caller's room), eight entries at a time and the last word padded with
+    /// `0xFF` as the rest of its entry already is, then mark them written.
+    /// The bytes go through the stack: `data` may be off the word boundary,
+    /// or in the flash itself. Answers the CRC of `data`, taken on the way.
+    fn write_data(&mut self, at: At, data: &[u8]) -> Result<u32> {
+        let first = at.index + 1;
+        let mut to = at.page * PAGE_SIZE + ENTRIES_OFFSET + first * ENTRY_SIZE;
+        let mut run = Run([0xFF; 8 * ENTRY_SIZE as usize]);
+        let mut crc = !0xFFFF_FFFFu32;
+        for part in data.chunks(run.0.len()) {
+            let words = part.len().next_multiple_of(4);
+            run.0[..part.len()].copy_from_slice(part);
+            run.0[part.len()..words].fill(0xFF);
+            crc = run.crc(crc, part.len());
+            self.flash.write(to, &run.0[..words])?;
+            to += words as u32;
         }
-        Ok(())
+        self.mark_run(
+            at.page,
+            first,
+            data.len().div_ceil(ENTRY_SIZE as usize) as u32,
+            ENTRY_WRITTEN,
+        )?;
+        Ok(!crc)
     }
 
     /// Mark the entries of the value at `at` erased: its header and, for a
-    /// string or a chunk, the data entries its span covers.
+    /// string or a chunk, the data entries its span covers. The header goes
+    /// last: a data entry left marked with its header gone would be read as
+    /// a header itself, and the page as corrupt from there on.
     fn erase_span(&mut self, at: At, e: &Entry) -> Result<()> {
-        for i in 0..e.span() {
-            self.mark(at.page, at.index + i, ENTRY_ERASED)?;
-        }
-        Ok(())
+        let span = e.span().min(ENTRIES_PER_PAGE - at.index);
+        self.mark_run(at.page, at.index, span, ENTRY_ERASED)
     }
 
     /// The namespace's index, creating the namespace when it is new.
@@ -917,34 +1343,43 @@ impl<F: Flash> Nvs<F> {
     /// Remove `key` from `ns`, whatever its type; `Ok(false)` when it was
     /// not there.
     pub fn remove(&mut self, ns: &str, key: &str) -> Result<bool> {
-        self.ns_cache = None;
-        self.verified = [[0; 2]; VERIFIED_PAGES];
         check_namespace(ns)?;
         check_key(key)?;
+        self.be_sure()?;
         let Some(ns) = self.namespace_index(ns.as_bytes())? else {
             return Ok(false);
         };
-        self.remove_in(ns, key.as_bytes())
+        let done = self.remove_in(ns, key.as_bytes());
+        if done.is_err() {
+            self.failed();
+        }
+        done
     }
 
     fn remove_in(&mut self, ns: u8, key: &[u8]) -> Result<bool> {
-        let Some((at, e)) = self.find_not_chunk(ns, key)? else {
+        self.settle()?;
+        let mut noted: Noted = [None; NOTED];
+        let Some((at, e)) = self.only_value(ns, key, &mut noted)? else {
             return Ok(false);
         };
-        if e.ty() == TYPE_BLOB_IDX {
-            let count = e.0[28];
-            let start = e.0[29];
-            // the index first, so a reader never sees an index without its chunks
-            self.mark(at.page, at.index, ENTRY_ERASED)?;
-            for c in 0..count {
-                if let Some((cat, ce)) = self.find_chunk(ns, key, start.wrapping_add(c))? {
-                    self.erase_span(cat, &ce)?;
-                }
-            }
-        } else {
-            self.erase_span(at, &e)?;
-        }
+        self.erase_value(ns, key, at, &e, &noted)?;
         Ok(true)
+    }
+
+    /// Mark the value named by the entry at `at` erased, its chunks too.
+    fn erase_value(&mut self, ns: u8, key: &[u8], at: At, e: &Entry, noted: &Noted) -> Result<()> {
+        if e.ty() != TYPE_BLOB_IDX {
+            return self.erase_span(at, e);
+        }
+        // the index first, so a reader never sees an index without its chunks
+        self.mark(at.page, at.index, ENTRY_ERASED)?;
+        for c in 0..e.0[28] {
+            let chunk = e.0[29].wrapping_add(c);
+            if let Some((cat, ce)) = self.chunk_noted(ns, key, chunk, noted)? {
+                self.erase_span(cat, &ce)?;
+            }
+        }
+        Ok(())
     }
 
     /// Store `value` as a blob under `key` in `ns`, replacing what was
@@ -957,26 +1392,40 @@ impl<F: Flash> Nvs<F> {
     /// `InvalidFormat` for an empty value, a value of more than 127 chunks,
     /// or a name outside the rules.
     pub fn put_blob(&mut self, ns: &str, key: &str, value: &[u8]) -> Result<()> {
-        self.ns_cache = None;
-        self.verified = [[0; 2]; VERIFIED_PAGES];
         check_namespace(ns)?;
         check_key(key)?;
         if value.is_empty() || value.len() > 0xFFFF * 64 {
             return Err(Error::InvalidFormat);
         }
-        let ns = self.namespace_index_or_create(ns.as_bytes())?;
-        let key = key.as_bytes();
+        let done = self.put_blob_in(ns.as_bytes(), key.as_bytes(), value);
+        if done.is_err() {
+            self.failed();
+        }
+        done
+    }
+
+    fn put_blob_in(&mut self, ns: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
+        self.settle()?;
+        let ns = self.namespace_index_or_create(ns)?;
         // the value there now decides the new version's chunk numbers
-        let old = self.find_not_chunk(ns, key)?;
+        let mut noted: Noted = [None; NOTED];
+        let old = self.only_value(ns, key, &mut noted)?;
         let start = match old {
             Some((_, e)) if e.ty() == TYPE_BLOB_IDX => e.0[29] ^ 0x80,
             _ => 0,
         };
+        let compactions = self.compactions;
         let mut written: u8 = 0;
         match self.write_blob(ns, key, value, start, &mut written) {
             Ok(()) => {}
             Err(e) => {
-                // the chunks this write put down go; the old value stays
+                // the chunks this write put down go; the old value stays.
+                // Half a compaction goes first, or its copies of them stay;
+                // on a flash that refuses that, it is left for the next write
+                self.failed();
+                if self.settle().is_err() {
+                    return Err(e);
+                }
                 for c in 0..written {
                     if let Some((cat, ce)) = self.find_chunk(ns, key, start.wrapping_add(c))? {
                         self.erase_span(cat, &ce)?;
@@ -985,22 +1434,20 @@ impl<F: Flash> Nvs<F> {
                 return Err(e);
             }
         }
-        // the new index is down: the old value goes, index first
-        if let Some((at, e)) = old {
-            if e.ty() == TYPE_BLOB_IDX {
-                let count = e.0[28];
-                let old_start = e.0[29];
-                self.mark(at.page, at.index, ENTRY_ERASED)?;
-                for c in 0..count {
-                    if let Some((cat, ce)) = self.find_chunk(ns, key, old_start.wrapping_add(c))? {
-                        self.erase_span(cat, &ce)?;
-                    }
-                }
-            } else {
-                self.erase_span(at, &e)?;
-            }
+        // the new index is down: the old value goes, index first. Making
+        // room may have compacted the page it was on; it is still in front
+        // of the new one, wherever it went
+        let Some((mut at, mut e)) = old else {
+            return Ok(());
+        };
+        if self.compactions != compactions {
+            noted = [None; NOTED];
+            let Some(moved) = self.find_not_chunk(ns, key)? else {
+                return Ok(());
+            };
+            (at, e) = moved;
         }
-        Ok(())
+        self.erase_value(ns, key, at, &e, &noted)
     }
 
     /// The chunks of `value` numbered from `start`, then its index;
@@ -1035,11 +1482,11 @@ impl<F: Flash> Nvs<F> {
                 key,
             );
             e.0[24..26].copy_from_slice(&(chunk_size as u16).to_le_bytes());
-            e.0[28..32].copy_from_slice(&crc32(chunk).to_le_bytes());
-            e.seal();
             let at = At { page, index: free };
             // data first, header last: an interrupted write leaves no header
-            self.write_data(at, chunk)?;
+            let crc = self.write_data(at, chunk)?;
+            e.0[28..32].copy_from_slice(&crc.to_le_bytes());
+            e.seal();
             self.write_entry(at, &e)?;
             *written += 1;
             offset += chunk_size;
@@ -1058,6 +1505,42 @@ impl<F: Flash> Nvs<F> {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Of sixteen slots' states, two bits each, the low bit of each slot that is
+/// in `state`.
+fn slots_in(word: u32, state: u8) -> u32 {
+    let differ = word ^ (u32::from(state) * 0x5555_5555);
+    !(differ | (differ >> 1)) & 0x5555_5555
+}
+
+/// A set of chunk numbers.
+#[derive(Default)]
+struct ChunkSet([u32; 8]);
+
+impl ChunkSet {
+    /// The numbers the value `e` is made of: none unless it is a blob's index.
+    fn of(e: Option<&Entry>) -> Self {
+        let mut set = ChunkSet::default();
+        if let Some(e) = e.filter(|e| e.ty() == TYPE_BLOB_IDX) {
+            for c in 0..e.0[28] {
+                set.insert(e.0[29].wrapping_add(c));
+            }
+        }
+        set
+    }
+    fn contains(&self, n: u8) -> bool {
+        self.0[usize::from(n / 32)] & (1 << (n % 32)) != 0
+    }
+    /// Add `n`; false when it was there already.
+    fn insert(&mut self, n: u8) -> bool {
+        let new = !self.contains(n);
+        self.0[usize::from(n / 32)] |= 1 << (n % 32);
+        new
+    }
+    fn within(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| a & !b == 0)
     }
 }
 
@@ -1469,6 +1952,55 @@ mod tests {
         }
     }
 
+    /// Strings and blobs of every length around the word and entry
+    /// boundaries read back as they were written, NUL aside, and damage to
+    /// any byte of them, the NUL too, is `Corrupt`.
+    #[test]
+    fn values_of_every_length_read_whole_and_checked() {
+        for len in 1..=100usize {
+            for string in [false, true] {
+                let data: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8 | 1).collect();
+                let mut nvs = Nvs::open(RamFlash::blank(2)).unwrap();
+                nvs.put_blob("janus", "k", &data).unwrap();
+                // the chunk is entry 1, its data from entry 2; a string is
+                // made of it by giving the header the string's type
+                let mut flash = nvs.into_flash();
+                let header = 64 + 32;
+                if string {
+                    let mut raw = [0u8; 32];
+                    raw.copy_from_slice(&flash.0[header..header + 32]);
+                    let mut e = Entry(raw);
+                    e.0[1] = TYPE_SZ;
+                    e.0[3] = CHUNK_ANY;
+                    e.seal();
+                    flash.0[header..header + 32].copy_from_slice(&e.0);
+                }
+                let want = len - usize::from(string);
+                let mut nvs = Nvs::open(RamFlash(flash.0.clone())).unwrap();
+                // on every place in a word
+                let mut buf = [0x55u8; 132];
+                for off in 0..4 {
+                    buf.fill(0x55);
+                    let out = &mut buf[off..off + 128];
+                    assert_eq!(nvs.get("janus", "k", out), Ok(Some(want)));
+                    assert_eq!(&out[..want], &data[..want]);
+                    assert_eq!(out[want..], [0x55; 128][want..], "nothing past the value");
+                }
+                let mut out = [0x55u8; 128];
+                assert_eq!(
+                    nvs.get("janus", "k", &mut out[..want.max(1) - 1]).is_err(),
+                    want > 0
+                );
+                for at in [0, want.saturating_sub(1), len - 1] {
+                    let mut bad = RamFlash(flash.0.clone());
+                    bad.0[header + 32 + at] ^= 0x40;
+                    let mut nvs = Nvs::open(bad).unwrap();
+                    assert_eq!(nvs.get("janus", "k", &mut out), Err(Error::Corrupt));
+                }
+            }
+        }
+    }
+
     #[test]
     fn reads_a_provisioning_image_key_for_key() {
         let mut nvs = Nvs::open(RamFlash::from_image(SETTINGS)).unwrap();
@@ -1610,6 +2142,631 @@ mod tests {
         assert_eq!(out, [5u8; 32]);
         assert!(kv.remove("mid.devkey").unwrap());
         assert_eq!(kv.get("bad key!", &mut out), Err(Error::InvalidFormat));
+    }
+
+    /// Flash that loses its power after a number of writes and erases:
+    /// every one after that fails and leaves the bytes as they are.
+    struct CutFlash {
+        ram: RamFlash,
+        left: usize,
+    }
+
+    impl CutFlash {
+        fn spend(&mut self) -> Result<()> {
+            self.left = self.left.checked_sub(1).ok_or(Error::Hardware)?;
+            Ok(())
+        }
+    }
+
+    impl Flash for CutFlash {
+        fn len(&self) -> u32 {
+            self.ram.len()
+        }
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<()> {
+            self.ram.read(offset, buf)
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
+            self.spend()?;
+            self.ram.write(offset, data)
+        }
+        fn erase_page(&mut self, offset: u32) -> Result<()> {
+            self.spend()?;
+            self.ram.erase_page(offset)
+        }
+    }
+
+    /// `op` on `image` with the power lost after every possible number of
+    /// writes: `check` gets what each left on the flash. Returns the cuts.
+    fn at_every_cut(
+        image: &[u8],
+        op: impl Fn(&mut Nvs<CutFlash>) -> Result<()>,
+        mut check: impl FnMut(usize, &[u8]),
+    ) -> usize {
+        for left in 0.. {
+            let ram = RamFlash::from_image(image);
+            let mut nvs = Nvs::open(CutFlash { ram, left }).unwrap();
+            let done = op(&mut nvs).is_ok();
+            check(left, &nvs.into_flash().ram.0);
+            if done {
+                return left;
+            }
+        }
+        unreachable!()
+    }
+
+    /// A partition of `pages` with a value written once and one rewritten
+    /// `rounds` times.
+    fn used(pages: usize, rounds: usize) -> Vec<u8> {
+        let mut nvs = Nvs::open(RamFlash::blank(pages)).unwrap();
+        nvs.put_blob("janus", "cold", &[0xC0; 200]).unwrap();
+        for i in 0..rounds {
+            nvs.put_blob("janus", "hot", &[i as u8; 322]).unwrap();
+        }
+        nvs.into_flash().0
+    }
+
+    /// A value whose page is compacted to make room for its own new version
+    /// is still replaced: the old one must be found where it went, not where
+    /// it was. Every number of rewrites before it, so that some of them put
+    /// the compaction exactly there.
+    #[test]
+    fn a_value_moved_by_its_own_rewrite_is_still_replaced() {
+        for rounds in 0..60 {
+            let mut nvs = Nvs::open(RamFlash::from_image(&used(3, rounds))).unwrap();
+            for v in [1u8, 2, 3] {
+                nvs.put_blob("janus", "cold", &[v; 200]).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [v; 200],
+                    "after {rounds} rewrites of the other"
+                );
+            }
+        }
+    }
+
+    /// The slots a cut-off write dirtied are not written into again.
+    #[test]
+    fn a_write_after_a_power_loss_reads_back() {
+        let image = used(3, 3);
+        let cuts = at_every_cut(
+            &image,
+            |nvs| nvs.put_blob("janus", "new", &[0x0F; 300]),
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                nvs.put_blob("janus", "next", &[0xF0; 300]).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "next").unwrap(),
+                    [0xF0; 300],
+                    "cut {cut}"
+                );
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [0xC0; 200],
+                    "cut {cut}"
+                );
+            },
+        );
+        assert!(cuts > 4, "{cuts} cuts");
+    }
+
+    /// `scrub`, which the next boot may do before any write, neither takes
+    /// what a cut-off write left for entries nor leaves its bytes there.
+    #[test]
+    fn a_scrub_after_a_power_loss_keeps_the_partition_readable() {
+        let image = used(4, 3);
+        at_every_cut(
+            &image,
+            |nvs| {
+                nvs.put_blob(
+                    "janus",
+                    "new",
+                    b"the-passphrase-that-was-cut-off-in-the-middle",
+                )
+            },
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                nvs.scrub().unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [0xC0; 200],
+                    "cut {cut}"
+                );
+                assert_eq!(
+                    get(&mut nvs, "janus", "hot").unwrap(),
+                    [2; 322],
+                    "cut {cut}"
+                );
+            },
+        );
+    }
+
+    /// An erase cut short can leave a blank header over old bytes: such a
+    /// page is erased before it is used.
+    #[test]
+    fn a_page_with_a_blank_header_over_old_bytes_is_erased_first() {
+        let mut flash = RamFlash::blank(3);
+        flash.0[64 + 3 * 32] = 0x12;
+        let mut nvs = Nvs::open(flash).unwrap();
+        nvs.put_blob("janus", "a", &[0xFF; 300]).unwrap();
+        assert_eq!(get(&mut nvs, "janus", "a").unwrap(), [0xFF; 300]);
+    }
+
+    /// Removing or replacing a value never leaves a page unreadable, wherever
+    /// the power goes: blobs, and strings as the provisioning tools write
+    /// them.
+    #[test]
+    fn an_erase_cut_short_leaves_every_other_value_readable() {
+        at_every_cut(
+            &used(3, 3),
+            |nvs| nvs.remove("janus", "cold").map(|_| ()),
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "hot").unwrap(),
+                    [2; 322],
+                    "cut {cut}"
+                );
+            },
+        );
+        at_every_cut(
+            SETTINGS,
+            |nvs| nvs.put_blob("janus", "wifi.psk", b"sealed where it lay"),
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "maker").unwrap(),
+                    b"did:mata:test",
+                    "cut {cut}"
+                );
+                let psk = get(&mut nvs, "janus", "wifi.psk").unwrap();
+                assert!(
+                    psk == b"census-pass" || psk == b"sealed where it lay",
+                    "cut {cut}"
+                );
+            },
+        );
+    }
+
+    /// What a cut-off write left under a key does not answer for the next
+    /// one, and does not come back when the key is removed.
+    #[test]
+    fn a_rewrite_after_a_power_loss_is_the_value() {
+        at_every_cut(
+            &used(3, 3),
+            |nvs| nvs.put_blob("janus", "cold", &[0xAA; 200]),
+            |cut, left| {
+                for removed in [false, true] {
+                    let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                    let now = get(&mut nvs, "janus", "cold").unwrap();
+                    assert!(now == [0xC0; 200] || now == [0xAA; 200], "cut {cut}");
+                    if removed {
+                        assert!(nvs.remove("janus", "cold").unwrap());
+                        assert_eq!(get(&mut nvs, "janus", "cold"), None, "cut {cut}");
+                    }
+                    for v in [1u8, 2, 3] {
+                        nvs.put_blob("janus", "cold", &[v; 200]).unwrap();
+                        assert_eq!(
+                            get(&mut nvs, "janus", "cold").unwrap(),
+                            [v; 200],
+                            "cut {cut}"
+                        );
+                    }
+                }
+            },
+        );
+    }
+
+    /// The power lost anywhere in a write that compacts, or in a scrub: every
+    /// value reads, and the partition keeps taking writes and removals for
+    /// good.
+    #[test]
+    fn a_compaction_cut_short_loses_nothing_and_blocks_nothing() {
+        // the last number of rewrites before one compacts
+        let page_of = |image: &[u8]| {
+            let nvs = Nvs::open(RamFlash::from_image(image)).unwrap();
+            nvs.order[0]
+        };
+        let rounds = (0..60).find(|&n| page_of(&used(3, n + 1)) != 0).unwrap();
+        let after = |cut: usize, left: &[u8], what: &str| {
+            let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+            assert_eq!(
+                get(&mut nvs, "janus", "cold").unwrap(),
+                [0xC0; 200],
+                "{what} {cut}"
+            );
+            for v in 0..40u8 {
+                nvs.put_blob("janus", "cold", &[v; 200])
+                    .unwrap_or_else(|e| panic!("{what} {cut}, write {v}: {e:?}"));
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [v; 200],
+                    "{what} {cut}"
+                );
+            }
+            assert!(get(&mut nvs, "janus", "hot").is_some(), "{what} {cut}");
+            for key in ["hot", "cold"] {
+                assert!(nvs.remove("janus", key).unwrap());
+                assert_eq!(
+                    get(&mut nvs, "janus", key),
+                    None,
+                    "{what} {cut}: {key} came back"
+                );
+            }
+        };
+        let mut first = 0;
+        at_every_cut(
+            &used(3, rounds),
+            |nvs| nvs.put_blob("janus", "hot", &[0xEE; 322]),
+            |cut, left| {
+                first = page_of(left);
+                after(cut, left, "write, cut");
+            },
+        );
+        assert_ne!(first, 0, "no compaction in it");
+        for pages in [3, 6] {
+            at_every_cut(
+                &used(pages, 13),
+                |nvs| nvs.scrub().map(|_| ()),
+                |cut, left| after(cut, left, "scrub, cut"),
+            );
+        }
+    }
+
+    /// One flash call that fails, whole or halfway, at every place in a
+    /// write, a removal and a scrub, and the same handle used on: it reads
+    /// what an open reads, and keeps taking writes.
+    #[test]
+    fn a_handle_that_saw_a_failure_goes_on_as_a_fresh_one() {
+        /// Fails call `left` once; half of what it was to do is done.
+        struct Once {
+            ram: RamFlash,
+            left: Option<usize>,
+            half: bool,
+        }
+        impl Once {
+            fn fails(&mut self) -> bool {
+                let now = self.left == Some(0);
+                self.left = self.left.and_then(|n| n.checked_sub(1));
+                now
+            }
+        }
+        impl Flash for Once {
+            fn len(&self) -> u32 {
+                self.ram.len()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<()> {
+                self.ram.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<()> {
+                if !self.fails() {
+                    return self.ram.write(offset, data);
+                }
+                // a page header goes down whole or not at all
+                if self.half && offset % PAGE_SIZE != 0 {
+                    self.ram.write(offset, &data[..data.len() / 8 * 4])?;
+                }
+                Err(Error::Hardware)
+            }
+            fn erase_page(&mut self, offset: u32) -> Result<()> {
+                if !self.fails() {
+                    return self.ram.erase_page(offset);
+                }
+                if self.half {
+                    let o = offset as usize;
+                    self.ram.0[o..o + 2048].fill(0xFF);
+                }
+                Err(Error::Hardware)
+            }
+        }
+        let mut failures = 0;
+        for (rounds, half, op) in (0..40).flat_map(|r| {
+            [(r, false), (r, true)]
+                .into_iter()
+                .flat_map(|(r, h)| (0..3).map(move |o| (r, h, o)))
+        }) {
+            let image = used(3, rounds);
+            for left in 0.. {
+                let what = format!("{rounds} rewrites, op {op}, half {half}, call {left}");
+                let ram = RamFlash::from_image(&image);
+                let mut nvs = Nvs::open(Once {
+                    ram,
+                    left: Some(left),
+                    half,
+                })
+                .unwrap();
+                let done = match op {
+                    0 => nvs.put_blob("janus", "hot", &[0xEE; 322]),
+                    1 => nvs.remove("janus", "hot").map(|_| ()),
+                    _ => nvs.scrub().map(|_| ()),
+                };
+                if done.is_ok() {
+                    break;
+                }
+                failures += 1;
+                let mut fresh = Nvs::open(RamFlash::from_image(&nvs.flash.ram.0)).unwrap();
+                let mut out = [[0u8; 400]; 2];
+                for key in ["hot", "cold"] {
+                    let kept = nvs.get("janus", key, &mut out[0]);
+                    assert_eq!(kept, fresh.get("janus", key, &mut out[1]), "{what}: {key}");
+                    assert_eq!(out[0], out[1], "{what}: {key}");
+                }
+                assert_eq!(out[0][..200], [0xC0; 200], "{what}");
+                for v in 0..30u8 {
+                    nvs.put_blob("janus", "hot", &[v; 322])
+                        .unwrap_or_else(|e| panic!("{what}, write {v}: {e:?}"));
+                    let n = nvs.get("janus", "hot", &mut out[0]);
+                    assert_eq!(
+                        (n, &out[0][..322]),
+                        (Ok(Some(322)), &[v; 322][..]),
+                        "{what}"
+                    );
+                }
+                nvs.scrub()
+                    .unwrap_or_else(|e| panic!("{what}, scrub: {e:?}"));
+                let n = nvs.get("janus", "cold", &mut out[0]);
+                assert_eq!(
+                    (n, &out[0][..200]),
+                    (Ok(Some(200)), &[0xC0; 200][..]),
+                    "{what}"
+                );
+            }
+        }
+        assert!(failures > 1000, "{failures}");
+    }
+
+    /// A page marked full with its slots unused gives them back: a scrub
+    /// leaves one when the stale entries are on another page, and what the
+    /// partition holds after it is what a fresh one would.
+    #[test]
+    fn a_page_marked_full_with_room_on_it_is_used_again() {
+        // values of 200 bytes until one is refused, with nothing erased
+        let fill = |nvs: &mut Nvs<RamFlash>| {
+            let mut n = 0u8;
+            while nvs.put_blob("janus", &format!("k{n}"), &[n; 200]).is_ok() {
+                n += 1;
+            }
+            for k in 0..n {
+                assert_eq!(get(nvs, "janus", &format!("k{k}")).unwrap(), [k; 200]);
+            }
+            n
+        };
+        let mut fresh = Nvs::open(RamFlash::blank(3)).unwrap();
+        fresh.put_blob("janus", "cold", &[0xC0; 200]).unwrap();
+        fresh.put_blob("janus", "hot", &[0; 322]).unwrap();
+        let most = fill(&mut fresh);
+        let mut idle = 0;
+        for rounds in 1..60 {
+            let mut nvs = Nvs::open(RamFlash::from_image(&used(3, rounds))).unwrap();
+            nvs.scrub().unwrap();
+            for i in 0..nvs.ordered {
+                let page = nvs.order[i];
+                let bitmap = nvs.bitmap(page).unwrap();
+                let empty = Nvs::<RamFlash>::count_in(&bitmap, ENTRY_EMPTY);
+                idle += u32::from(nvs.full & (1 << page) != 0 && empty > 20);
+            }
+            // a value split over two pages may cost one more header
+            assert!(fill(&mut nvs) + 1 >= most, "after {rounds} rewrites");
+            assert_eq!(get(&mut nvs, "janus", "cold").unwrap(), [0xC0; 200]);
+        }
+        assert!(idle > 0, "no scrub left such a page");
+    }
+
+    /// A handle that has compacted says what a fresh one says about a
+    /// partition with a damaged entry on it: the namespace moved behind the
+    /// damage, and its place is not remembered.
+    #[test]
+    fn a_damaged_entry_is_reported_after_a_compaction_as_after_an_open() {
+        let mut nvs = Nvs::open(RamFlash::blank(3)).unwrap();
+        while nvs.ordered < 2 {
+            nvs.put_blob("janus", "hot", &[7; 322]).unwrap();
+        }
+        nvs.put_blob("janus", "late", &[1; 40]).unwrap();
+        nvs.put_blob("janus", "last", &[2; 40]).unwrap();
+        let (at, _) = nvs.find_not_chunk(1, b"last").unwrap().unwrap();
+        assert_eq!(at.page, nvs.order[1]);
+        let mut image = nvs.into_flash().0;
+        image[(at.page * PAGE_SIZE + ENTRIES_OFFSET + at.index * ENTRY_SIZE) as usize + 9] ^= 1;
+
+        let mut nvs = Nvs::open(RamFlash(image)).unwrap();
+        let mut out = [0u8; 40];
+        assert_eq!(nvs.get("janus", "late", &mut out), Ok(Some(40)));
+        assert_eq!(nvs.scrub(), Ok(1));
+        let kept = nvs.get("janus", "late", &mut out);
+        let mut fresh = Nvs::open(nvs.into_flash()).unwrap();
+        assert_eq!(kept, fresh.get("janus", "late", &mut out));
+        assert_eq!(kept, Err(Error::Corrupt));
+    }
+
+    /// The index kept across writes, compactions and scrubs is the one an
+    /// open would read, before and after the sequence numbers wrap.
+    #[test]
+    fn the_index_kept_is_the_index_read() {
+        for first in [0, u32::MAX - 6, u32::MAX - 1, u32::MAX] {
+            let mut image = std::vec![0xFFu8; 4 * PAGE_SIZE as usize];
+            image[..4].copy_from_slice(&STATE_ACTIVE.to_le_bytes());
+            image[4..8].copy_from_slice(&first.to_le_bytes());
+            image[8] = VERSION2;
+            let crc = crc32(&image[4..28]);
+            image[28..32].copy_from_slice(&crc.to_le_bytes());
+            let mut nvs = Nvs::open(RamFlash(image)).unwrap();
+            for i in 0..300usize {
+                nvs.put_blob(
+                    "janus",
+                    ["a", "b", "c"][i % 3],
+                    &[i as u8; 700][..i % 700 + 1],
+                )
+                .unwrap();
+                if i % 50 == 49 {
+                    nvs.scrub().unwrap();
+                }
+                let fresh = Nvs::open(RamFlash::from_image(&nvs.flash.0)).unwrap();
+                let of = |n: &Nvs<RamFlash>| {
+                    let order = n.order[..n.ordered].to_vec();
+                    (order, n.active, n.full, n.max_seq)
+                };
+                assert_eq!(of(&nvs), of(&fresh), "from {first}, write {i}");
+            }
+        }
+    }
+
+    /// Values a firmware without that look wrote behind such a copy stay:
+    /// the page then has something of its own, erased or live.
+    #[test]
+    fn a_copy_with_later_values_behind_it_is_left_alone() {
+        let mut seen = 0;
+        at_every_cut(
+            &used(3, 13),
+            |nvs| nvs.scrub().map(|_| ()),
+            |cut, left| {
+                let mut nvs = Nvs::open(RamFlash::from_image(left)).unwrap();
+                if nvs.ordered < 2 || nvs.order[1] == 0 {
+                    return;
+                }
+                nvs.settled = true;
+                let late = nvs
+                    .put_blob("janus", "late", &[1; 40])
+                    .and_then(|()| nvs.put_blob("janus", "late", &[2; 40]))
+                    .and_then(|()| nvs.get("janus", "late", &mut [0; 40]));
+                // cut within a value's copy, that page was lost before this
+                if late != Ok(Some(40)) {
+                    return;
+                }
+                let mut nvs = Nvs::open(nvs.into_flash()).unwrap();
+                seen += 1;
+                nvs.put_blob("janus", "more", &[3; 40]).unwrap();
+                assert_eq!(
+                    get(&mut nvs, "janus", "late").unwrap(),
+                    [2; 40],
+                    "cut {cut}"
+                );
+                assert_eq!(
+                    get(&mut nvs, "janus", "cold").unwrap(),
+                    [0xC0; 200],
+                    "cut {cut}"
+                );
+            },
+        );
+        assert!(seen > 3, "{seen} copies");
+    }
+
+    /// The blank check sees one cleared bit in any byte of the entries it
+    /// is asked about, and none in the others.
+    #[test]
+    fn the_blank_check_looks_at_every_byte() {
+        let mut run = Run([0xFF; 256]);
+        for at in 0..256u32 {
+            run.0[at as usize] = !(1 << (at % 8));
+            for (first, count) in (0..8).flat_map(|f| (0..=8 - f).map(move |c| (f, c))) {
+                let hit = (first..first + count).contains(&(at / ENTRY_SIZE));
+                assert_eq!(run.is_blank(first, count), !hit, "byte {at}");
+            }
+            run.0[at as usize] = 0xFF;
+        }
+    }
+
+    /// An entry's CRC, a word at a time, is the bitwise one over the bytes
+    /// before and after its own field.
+    #[test]
+    fn the_crc_of_an_entry_is_the_bitwise_crc() {
+        let mut x = 5u32;
+        for _ in 0..500 {
+            let mut e = Entry([0; 32]);
+            e.0.fill_with(|| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            });
+            let mut covered = e.0[..4].to_vec();
+            covered.extend_from_slice(&e.0[8..]);
+            assert_eq!(e.crc(), crc32_bitwise(&covered));
+        }
+    }
+
+    /// The CRC taken a word at a time from the aligned buffer is the bitwise
+    /// one, for every length.
+    #[test]
+    fn the_crc_of_a_run_is_the_bitwise_crc() {
+        let mut run = Run([0; 256]);
+        let mut x = 7u32;
+        run.0.fill_with(|| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        });
+        for len in 0..=256 {
+            let whole = !run.crc(!0xFFFF_FFFFu32, len);
+            assert_eq!(whole, crc32_bitwise(&run.0[..len]), "{len} bytes");
+        }
+    }
+
+    /// The word-wise bitmap walks are the slot-by-slot ones, over random
+    /// bitmaps, runs of one state and every starting slot.
+    #[test]
+    fn the_bitmap_words_answer_as_the_slots_do() {
+        let mut x = 0x2545_F491u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for round in 0..400u32 {
+            let mut bitmap = [0u8; 32];
+            for b in &mut bitmap {
+                *b = match round % 5 {
+                    0 => next() as u8,
+                    1 => (next() | next() | next()) as u8,
+                    2 => [0xFF, 0xAA, 0x00][(next() % 3) as usize],
+                    3 => 0xFF,
+                    _ => 0x00,
+                };
+            }
+            let marked = (0..ENTRIES_PER_PAGE)
+                .rev()
+                .find(|&i| Nvs::<RamFlash>::entry_state(&bitmap, i) != ENTRY_EMPTY);
+            assert_eq!(
+                Nvs::<RamFlash>::marked_end(&bitmap),
+                marked.map_or(0, |i| i + 1)
+            );
+            for state in [ENTRY_EMPTY, ENTRY_WRITTEN, ENTRY_ERASED] {
+                let is = |i: &u32| Nvs::<RamFlash>::entry_state(&bitmap, *i) == state;
+                for from in 0..=ENTRIES_PER_PAGE + 40 {
+                    let want = (from..ENTRIES_PER_PAGE)
+                        .find(is)
+                        .unwrap_or(ENTRIES_PER_PAGE);
+                    assert_eq!(Nvs::<RamFlash>::next_in(&bitmap, from, state), want);
+                }
+                let want = (0..ENTRIES_PER_PAGE).filter(is).count() as u32;
+                assert_eq!(Nvs::<RamFlash>::count_in(&bitmap, state), want);
+            }
+        }
+    }
+
+    /// The key test against the key read out, over short, full and damaged
+    /// fields (bytes after the NUL are not the key's).
+    #[test]
+    fn a_key_matches_as_its_field_reads() {
+        let keys: [&[u8]; 8] = [
+            b"a",
+            b"ab",
+            b"abc",
+            b"b",
+            b"wifi.psk",
+            b"wifi.psk2",
+            b"abcdefghijklmno",
+            b"abcdefghijklmnop",
+        ];
+        for stored in keys {
+            for junk in [0u8, b'x'] {
+                let mut e = Entry::new(1, TYPE_U8, 1, CHUNK_ANY, stored);
+                if stored.len() < 15 {
+                    e.0[8 + stored.len() + 1..24].fill(junk);
+                }
+                for key in keys {
+                    assert_eq!(e.is_key(key), e.key() == key, "{stored:?} {key:?}");
+                }
+            }
+        }
+        let empty = Entry::new(1, TYPE_U8, 1, CHUNK_ANY, b"");
+        assert!(!empty.is_key(b"a"));
     }
 
     #[test]

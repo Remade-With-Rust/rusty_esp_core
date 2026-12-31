@@ -51,6 +51,10 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+// the tests want `std` whatever the features
+#[cfg(all(test, not(feature = "std")))]
+#[macro_use]
+extern crate std;
 
 pub mod capability;
 pub mod error;

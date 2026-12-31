@@ -128,7 +128,30 @@ impl Capability {
     /// Parse a wire tag.
     #[must_use]
     pub fn parse(tag: &str) -> Option<Capability> {
-        Capability::ALL.iter().copied().find(|c| c.tag() == tag)
+        const KEYS: [u16; Capability::ALL.len()] = {
+            let mut keys = [0; Capability::ALL.len()];
+            let mut i = 0;
+            while i < keys.len() {
+                keys[i] = tag_key(Capability::ALL[i].tag());
+                i += 1;
+            }
+            keys
+        };
+        let key = tag_key(tag);
+        KEYS.iter()
+            .zip(Capability::ALL)
+            .find(|&(&k, c)| k == key && c.tag() == tag)
+            .map(|(_, c)| *c)
+    }
+}
+
+/// A tag's length and last byte: almost every other tag differs in it, so a
+/// tag is looked for by its key and compared once, not two dozen times.
+const fn tag_key(tag: &str) -> u16 {
+    let tag = tag.as_bytes();
+    match tag.last() {
+        Some(&last) => (tag.len() as u8 as u16) << 8 | last as u16,
+        None => 0,
     }
 }
 
@@ -214,16 +237,30 @@ impl Declared {
             Status::Available | Status::Preview => !self.backing.is_empty(),
             Status::Planned => self.backing.is_empty(),
         };
-        let clean = self
-            .backing
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let clean = self.backing.bytes().all(in_a_crate_name);
         if ok && clean {
             Ok(())
         } else {
             Err(Error::InvalidFormat)
         }
     }
+}
+
+/// True for the bytes of a crate's name: ASCII letters, digits, `_`, `-`.
+fn in_a_crate_name(b: u8) -> bool {
+    /// A bit for each of them.
+    const NAME: [u32; 8] = {
+        let mut set = [0u32; 8];
+        let mut b = 0u8;
+        while b < 128 {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                set[(b / 32) as usize] |= 1 << (b % 32);
+            }
+            b += 1;
+        }
+        set
+    };
+    NAME[usize::from(b / 32)] & (1 << (b % 32)) != 0
 }
 
 /// The Espressif part the firmware runs on.
@@ -329,12 +366,10 @@ impl<'a> Manifest<'a> {
     pub fn validate(&self) -> Result<()> {
         check_field(self.model)?;
         check_field(self.firmware)?;
-        for (i, d) in self.declared.iter().enumerate() {
+        let mut seen = CapabilitySet::default();
+        for d in self.declared {
             d.validate()?;
-            if self.declared[..i]
-                .iter()
-                .any(|e| e.capability == d.capability)
-            {
+            if !seen.insert(d.capability) {
                 return Err(Error::InvalidFormat);
             }
         }
@@ -394,6 +429,23 @@ impl<'a> Manifest<'a> {
     }
 }
 
+/// The capabilities met so far, a bit each: one device, one truth per
+/// capability.
+#[derive(Default)]
+struct CapabilitySet(u32);
+
+const _: () = assert!(Capability::ALL.len() <= u32::BITS as usize);
+
+impl CapabilitySet {
+    /// Add `capability`; false when it was there already.
+    fn insert(&mut self, capability: Capability) -> bool {
+        let bit = 1 << capability as u32;
+        let new = self.0 & bit == 0;
+        self.0 |= bit;
+        new
+    }
+}
+
 /// The `model` / `firmware` field rule: non-empty, at most
 /// [`MAX_FIELD_LEN`] bytes, no newline, no `=`, no control character.
 fn check_field(field: &str) -> Result<()> {
@@ -443,6 +495,36 @@ fn encode_lines<'s>(
     Ok(w.len())
 }
 
+/// `text` before and after the first `at`, an ASCII byte. The pieces of a
+/// manifest are a dozen bytes or two, so a plain walk is shorter than the
+/// searcher behind `str::split`.
+#[cfg(feature = "alloc")]
+fn cut(text: &str, at: u8) -> Option<(&str, &str)> {
+    let i = text.bytes().position(|b| b == at)?;
+    Some((text.get(..i)?, text.get(i + 1..)?))
+}
+
+/// The pieces of `rest` between `end` bytes, as `str::split` gives them.
+#[cfg(feature = "alloc")]
+struct Pieces<'a> {
+    rest: Option<&'a str>,
+    end: u8,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> Iterator for Pieces<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        let rest = self.rest?;
+        let (piece, rest) = match cut(rest, self.end) {
+            Some((piece, rest)) => (piece, Some(rest)),
+            None => (rest, None),
+        };
+        self.rest = rest;
+        Some(piece)
+    }
+}
+
 /// One declaration read back from the wire (`alloc`).
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -463,10 +545,7 @@ impl ParsedDeclared {
             Status::Available | Status::Preview => !self.backing.is_empty(),
             Status::Planned => self.backing.is_empty(),
         };
-        let clean = self
-            .backing
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let clean = self.backing.bytes().all(in_a_crate_name);
         if ok && clean {
             Ok(())
         } else {
@@ -505,7 +584,10 @@ impl ParsedManifest {
         use alloc::string::ToString;
         let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidFormat)?;
         let body = text.strip_suffix('\n').ok_or(Error::InvalidFormat)?;
-        let mut lines = body.split('\n');
+        let mut lines = Pieces {
+            rest: Some(body),
+            end: b'\n',
+        };
         match lines.next() {
             Some("janus/1") => {}
             Some(v) if v.starts_with("janus/") => return Err(Error::Unsupported),
@@ -527,13 +609,11 @@ impl ParsedManifest {
         check_field(firmware)?;
         let chip = Chip::parse(chip_tag).ok_or(Error::Unsupported)?;
         let mut declared = alloc::vec::Vec::new();
+        let mut seen = CapabilitySet::default();
         for line in lines {
             let rest = line.strip_prefix("cap=").ok_or(Error::InvalidFormat)?;
-            let mut parts = rest.splitn(3, ':');
-            let (tag, status, backing) = match (parts.next(), parts.next(), parts.next()) {
-                (Some(t), Some(s), Some(b)) => (t, s, b),
-                _ => return Err(Error::InvalidFormat),
-            };
+            let (tag, rest) = cut(rest, b':').ok_or(Error::InvalidFormat)?;
+            let (status, backing) = cut(rest, b':').ok_or(Error::InvalidFormat)?;
             let capability = Capability::parse(tag).ok_or(Error::Unsupported)?;
             let status = Status::parse(status).ok_or(Error::InvalidFormat)?;
             let d = ParsedDeclared {
@@ -542,10 +622,7 @@ impl ParsedManifest {
                 backing: backing.to_string(),
             };
             d.validate()?;
-            if declared
-                .iter()
-                .any(|e: &ParsedDeclared| e.capability == capability)
-            {
+            if !seen.insert(capability) {
                 return Err(Error::InvalidFormat);
             }
             declared.push(d);
@@ -570,12 +647,10 @@ impl ParsedManifest {
     pub fn validate(&self) -> Result<()> {
         check_field(&self.model)?;
         check_field(&self.firmware)?;
-        for (i, d) in self.declared.iter().enumerate() {
+        let mut seen = CapabilitySet::default();
+        for d in &self.declared {
             d.validate()?;
-            if self.declared[..i]
-                .iter()
-                .any(|e| e.capability == d.capability)
-            {
+            if !seen.insert(d.capability) {
                 return Err(Error::InvalidFormat);
             }
         }
@@ -690,6 +765,67 @@ mod tests {
         assert_eq!(Capability::parse("nope"), None);
         for s in [Status::Available, Status::Preview, Status::Planned] {
             assert_eq!(Status::parse(s.tag()), Some(s));
+        }
+    }
+
+    /// The pieces are `str::split`'s, and two cuts are `splitn(3)`.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn the_pieces_are_those_of_split() {
+        const TEXT: [&str; 6] = [":", "\n", "a", "bc", "\u{e9}", "\u{1f980}"];
+        let mut rng = Lcg(11);
+        for _ in 0..4000 {
+            let mut text = alloc::string::String::new();
+            for _ in 0..rng.below(12) {
+                text.push_str(TEXT[rng.below(6) as usize]);
+            }
+            let pieces = Pieces {
+                rest: Some(&text),
+                end: b'\n',
+            };
+            assert!(pieces.eq(text.split('\n')), "{text:?}");
+            let mut parts = text.splitn(3, ':');
+            let three = match (parts.next(), parts.next(), parts.next()) {
+                (Some(a), Some(b), Some(c)) => Some((a, b, c)),
+                _ => None,
+            };
+            let two = cut(&text, b':').and_then(|(a, rest)| {
+                let (b, c) = cut(rest, b':')?;
+                Some((a, b, c))
+            });
+            assert_eq!(two, three, "{text:?}");
+        }
+    }
+
+    /// The search by key answers as the plain search does: for every tag,
+    /// every one-byte change to one, every cut, and lengths that wrap.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn a_tag_is_found_as_the_plain_search_finds_it() {
+        let plain = |tag: &str| Capability::ALL.iter().copied().find(|c| c.tag() == tag);
+        assert_eq!(Capability::parse(""), None);
+        for c in Capability::ALL {
+            let tag = c.tag();
+            for i in 0..tag.len() {
+                assert_eq!(Capability::parse(&tag[..i]), plain(&tag[..i]));
+                for b in 0..128u8 {
+                    let mut t = tag.as_bytes().to_vec();
+                    t[i] = b;
+                    let t = alloc::string::String::from_utf8(t).unwrap();
+                    assert_eq!(Capability::parse(&t), plain(&t), "{t:?}");
+                }
+            }
+            let mut long = alloc::string::String::from("x").repeat(256);
+            long.push_str(tag);
+            assert_eq!(Capability::parse(&long), None);
+        }
+    }
+
+    #[test]
+    fn a_crate_name_is_letters_digits_and_two_marks() {
+        for b in 0..=255u8 {
+            let named = b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+            assert_eq!(in_a_crate_name(b), named, "{b}");
         }
     }
 
