@@ -25,7 +25,7 @@ harness = false
 rusty_esp_rtos = { path = "../../crates/rusty_esp_rtos", default-features = false, features = ["kernel"] }
 # 1.2.0 is Janus's S3 companion set; Kairos's own cells run 1.2.1. Both
 # resolve xtensa-lx-rt 0.23, which is the joint that actually has to hold.
-esp-hal = { version = "=1.2.0", features = ["esp32s3", "unstable"] }
+esp-hal = { version = "1.2.3", features = ["esp32s3", "unstable"] }
 esp-bootloader-esp-idf = { version = "=0.6.0", features = ["esp32s3"] }
 esp-println = { version = "=0.18.0", features = ["esp32s3"] }
 esp-backtrace = { version = "=0.20.0", features = ["esp32s3", "panic-handler", "println"] }

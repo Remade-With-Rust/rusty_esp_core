@@ -56,7 +56,7 @@ use rusty_esp_rtos::core_types::handle::TaskHandle;
 use rusty_esp_rtos::core_types::hooks::NoTickHook;
 use rusty_esp_rtos::core_types::tick::Bits32;
 use rusty_esp_rtos::core_types::trace::{Event, Trace};
-use rusty_esp_rtos::kernel::{Kernel, items_for, lists_for};
+use rusty_esp_rtos::kernel::{Kernel, list_slots_for, lists_for};
 use rusty_esp_rtos::port::{
     Context, XtensaPort, clear_switch_request, enable_switching, new_task_context, switch_context,
     yield_now,
@@ -115,6 +115,7 @@ const QUEUES: usize = 2;
 const QSLOTS: usize = 8;
 const TIMERS: usize = 1;
 const GROUPS: usize = 1;
+const LISTS: usize = lists_for(S3Config::MAX_PRIORITIES, QUEUES, GROUPS);
 
 type K = Kernel<
     S3Config,
@@ -122,8 +123,8 @@ type K = Kernel<
     NoTrace,
     NoTickHook,
     TASKS,
-    { items_for(TASKS, TIMERS) },
-    { lists_for(S3Config::MAX_PRIORITIES, QUEUES, GROUPS) },
+    { list_slots_for(TASKS, TIMERS, LISTS) },
+    LISTS,
     QUEUES,
     QSLOTS,
     1,
